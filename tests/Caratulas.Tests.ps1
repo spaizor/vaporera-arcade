@@ -28,6 +28,10 @@ Describe 'Get-ParecidoTitulo' {
     It '"<Buscado>" y "<Candidato>" son distintos (0): el número de la saga manda' -ForEach @(
         @{ Buscado = 'Forza Horizon 5'; Candidato = 'Forza Horizon 6' }
         @{ Buscado = 'Forza Horizon 5'; Candidato = 'Forza Horizon 4: Standard Edition' }
+        @{ Buscado = 'Final Fantasy VII'; Candidato = 'Final Fantasy VIII' }
+        @{ Buscado = 'Dark Souls II'; Candidato = 'Dark Souls III' }
+        @{ Buscado = 'Civilization V'; Candidato = 'Civilization VI' }
+        @{ Buscado = 'Dark Souls II'; Candidato = 'Dark Souls 3' }
     ) {
         Get-ParecidoTitulo $Buscado $Candidato | Should -Be 0
     }
@@ -44,7 +48,39 @@ Describe 'Get-ParecidoTitulo' {
         Get-ParecidoTitulo $Buscado $Candidato | Should -Be 1
     }
 
-    # El numero solo en uno de los dos suele ser la edicion: decide la distancia y tiene que
+    It '"<Buscado>" y "<Candidato>" son el mismo, en romanos o en cifras, pero no el título exacto' -ForEach @(
+        @{ Buscado = 'Final Fantasy VII'; Candidato = 'Final Fantasy 7' }
+        @{ Buscado = 'Halo 3'; Candidato = 'Halo III' }
+        @{ Buscado = 'Wolfenstein 2: The New Colossus'; Candidato = 'Wolfenstein II: The New Colossus' }
+    ) {
+        $p = Get-ParecidoTitulo $Buscado $Candidato
+        $p | Should -BeGreaterOrEqual $MinParecidoTitulo
+        $p | Should -BeLessThan 1
+    }
+
+    # la X es ambigua: el exacto tiene que ganar siempre
+    It '"Mega Man X" se parece más a sí mismo que a "Mega Man 10"' {
+        Get-ParecidoTitulo 'Mega Man X' 'Mega Man X' | Should -Be 1
+        Get-ParecidoTitulo 'Mega Man X' 'Mega Man 10' | Should -BeLessThan 1
+    }
+
+    It 'la primera palabra no es un número romano: "X-COM" y "XCOM"' {
+        Get-ParecidoTitulo 'X-COM' 'XCOM' | Should -BeGreaterOrEqual $MinParecidoTitulo
+    }
+
+    # Por debajo del corte pero no a 0: en "Elegir el juego" tiene que seguir saliendo arriba
+    It '"<Buscado>" no da por buena otra entrega, "<Candidato>", y la deja cerca' -ForEach @(
+        @{ Buscado = 'The Witcher'; Candidato = 'The Witcher 3' }
+        @{ Buscado = 'Portal'; Candidato = 'Portal 2' }
+        @{ Buscado = 'Portal 2'; Candidato = 'Portal' }
+        @{ Buscado = 'Dark Souls'; Candidato = 'Dark Souls II' }
+    ) {
+        $p = Get-ParecidoTitulo $Buscado $Candidato
+        $p | Should -BeLessThan $MinParecidoTitulo
+        $p | Should -BeGreaterThan 0.5
+    }
+
+    # Un anio solo en uno de los dos suele ser la edicion: decide la distancia y tiene que
     # pasar el corte
     It '"Sea of Thieves" da por bueno "Sea of Thieves: 2026 Edition"' {
         Get-ParecidoTitulo 'Sea of Thieves' 'Sea of Thieves: 2026 Edition' | Should -BeGreaterOrEqual $MinParecidoTitulo
@@ -539,6 +575,143 @@ Describe 'Get-StoreCandidatos' {
         $r[0].EsJuego | Should -BeTrue
         $r[1].EsJuego | Should -BeFalse
         $r[2].Editor | Should -Be ''
+    }
+    It 'si la Store falla no lanza: lo dice y lo apunta' {
+        Mock Invoke-RestMethod { throw 'sin red' }
+        $lineas = New-Object System.Collections.ArrayList
+        $f = @{}
+        @(Get-StoreCandidatos -Nombre 'Rayman' -Fallos $f -Log { param($m) [void]$lineas.Add($m) }).Count | Should -Be 0
+        ($lineas -join ' ') | Should -Match 'la Store ha fallado: sin red'
+        $f['Microsoft Store'] | Should -Be 'sin red'
+    }
+}
+
+# Con un solo resultado, PowerShell devuelve el objeto suelto y se tomaba por ninguno
+Describe 'Find-StoreId y Find-SgdbId con <Cuantos> resultado(s)' -ForEach @(@{ Cuantos = 1 }, @{ Cuantos = 2 }) {
+    It 'la Store encuentra el bueno' {
+        Mock Invoke-RestMethod {
+            $todos = @([pscustomobject]@{ ProductId = '9ORI'; Title = 'Rayman Origins'; ProductFamilyName = 'Games' }
+                       [pscustomobject]@{ ProductId = '9XXX'; Title = 'Otra cosa'; ProductFamilyName = 'Games' })
+            [pscustomobject]@{ Payload = [pscustomobject]@{ SearchResults = @($todos | Select-Object -First $Cuantos) } }
+        }
+        Find-StoreId -Nombre 'Rayman Origins' | Should -Be '9ORI'
+    }
+    It 'SteamGridDB encuentra el bueno' {
+        Mock Invoke-RestMethod {
+            $todos = @([pscustomobject]@{ id = 11; name = 'Rayman Origins' }, [pscustomobject]@{ id = 22; name = 'Otra cosa' })
+            [pscustomobject]@{ data = @($todos | Select-Object -First $Cuantos) }
+        }
+        Find-SgdbId -Nombre 'Rayman Origins' -Cabeceras @{} | Should -Be '11'
+    }
+}
+
+Describe 'Find-StoreId y Find-SgdbId sin resultados' {
+    It 'no encuentran nada y no lanzan' {
+        Mock Invoke-RestMethod { [pscustomobject]@{ Payload = [pscustomobject]@{ SearchResults = @() }; data = @() } }
+        Find-StoreId -Nombre 'Nada' | Should -BeNullOrEmpty
+        Find-SgdbId -Nombre 'Nada' -Cabeceras @{} | Should -BeNullOrEmpty
+    }
+}
+
+Describe 'Get-StoreProducto' {
+    It 'con el código <Codigo> devuelve $null y apunta el fallo: <Apunta>' -ForEach @(
+        @{ Codigo = 0;   Apunta = $true }
+        @{ Codigo = 503; Apunta = $true }
+        @{ Codigo = 404; Apunta = $false }
+    ) {
+        Mock Invoke-RestMethod { throw 'fallo' }
+        Mock Get-CodigoHttp { $Codigo }
+        $f = @{}
+        Get-StoreProducto -StoreId '9ABC' -Fallos $f | Should -BeNullOrEmpty
+        $f.ContainsKey('Microsoft Store') | Should -Be $Apunta
+    }
+}
+
+Describe 'New-CaratulasSteam cuando falla la conexión' {
+    BeforeAll {
+        $grid = Join-Path $TestDrive 'grid-sin-red'
+        $juego = [pscustomobject]@{ Nombre = 'Juego'; Carpeta = (Join-Path $TestDrive 'no-existe'); Icono = ''; LaunchOptions = ''; StoreId = '' }
+        Mock Get-SgdbClave { 'clave' }
+    }
+    It 'sin red compone con lo local y dice qué webs han fallado' {
+        Mock Invoke-RestMethod { throw 'sin red' }
+        $r = New-CaratulasSteam -Juego $juego -AppId 42 -GridDir $grid
+        $r.SinRespuesta | Should -Be 'Microsoft Store y SteamGridDB'
+        Test-Path -LiteralPath $r.Rutas['p'] | Should -BeTrue
+    }
+    It 'si contestan que no lo conocen, no es un fallo' {
+        Mock Invoke-RestMethod { [pscustomobject]@{ Payload = [pscustomobject]@{ SearchResults = @() }; data = @() } }
+        (New-CaratulasSteam -Juego $juego -AppId 42 -GridDir $grid).SinRespuesta | Should -Be ''
+    }
+    It 'si falla la Store pero SteamGridDB lo tiene, no se avisa' {
+        Mock Invoke-RestMethod { throw 'sin red' }
+        Mock Get-SgdbImagenes { @{ Id = '77'; Poster = 'https://x/p.png' } }
+        Mock Get-BitmapDesdeUrl { New-BitmapPrueba 60 90 }
+        $r = New-CaratulasSteam -Juego $juego -AppId 42 -GridDir $grid
+        $r.Origen | Should -Be 'SteamGridDB'
+        $r.SinRespuesta | Should -Be ''
+    }
+}
+
+# El catalogo contesta, pero las imagenes no llegan. Con file:// para no usar la red: un fichero
+# que no existe falla igual que una descarga (WebException)
+Describe 'New-CaratulasSteam cuando el catálogo contesta y las imágenes no se descargan' {
+    BeforeAll {
+        $grid = Join-Path $TestDrive 'grid-sin-imagenes'
+        $juego = [pscustomobject]@{ Nombre = 'Juego'; Carpeta = (Join-Path $TestDrive 'no-existe'); Icono = ''; LaunchOptions = ''; StoreId = '9ABC' }
+        $noLlega = ([Uri](Join-Path $TestDrive 'no-existe.png')).AbsoluteUri
+        $f = Join-Path $TestDrive 'vacia.png'; [IO.File]::WriteAllBytes($f, [byte[]]@()); $vacia = ([Uri]$f).AbsoluteUri
+        $f = Join-Path $TestDrive 'texto.png'; [IO.File]::WriteAllText($f, 'esto no es una imagen'); $texto = ([Uri]$f).AbsoluteUri
+        $f = Join-Path $TestDrive 'buena.png'; $bm = New-BitmapPrueba 60 90; $bm.Save($f); $bm.Dispose(); $buena = ([Uri]$f).AbsoluteUri
+        Mock Get-SgdbClave { $null }
+    }
+    It 'las de la Store: lo dice en el registro y en SinRespuesta' {
+        Mock Get-StoreImagenes { [pscustomobject]@{ Titulo = 'Juego'; Imagenes = @{ Poster = @{ Uri = $noLlega }; SuperHeroArt = @{ Uri = $noLlega } } } }
+        $lineas = New-Object System.Collections.ArrayList
+        $r = New-CaratulasSteam -Juego $juego -AppId 42 -GridDir $grid -Log { param($m) [void]$lineas.Add($m) }
+        $r.Origen | Should -Be 'assets locales'
+        $r.SinRespuesta | Should -Be 'Microsoft Store'
+        ($lineas -join ' ') | Should -Match 'una imagen de Microsoft Store no se ha podido usar: No he podido descargar'
+    }
+    It 'las de SteamGridDB' {
+        Mock Get-SgdbImagenes { @{ Id = '77'; Poster = $noLlega } }
+        (New-CaratulasSteam -Juego $juego -AppId 42 -GridDir $grid -OrigenArte 'SteamGridDB').SinRespuesta | Should -Be 'SteamGridDB'
+    }
+    It 'solo falla la portada: el origen es la Store, pero la portada es compuesta y se avisa' {
+        Mock Get-StoreImagenes { [pscustomobject]@{ Titulo = 'Juego'; Imagenes = @{ Poster = @{ Uri = $noLlega }; SuperHeroArt = @{ Uri = $buena } } } }
+        $r = New-CaratulasSteam -Juego $juego -AppId 42 -GridDir $grid
+        $r.Origen | Should -Be 'Microsoft Store (oficial)'
+        $r.SinRespuesta | Should -Be 'Microsoft Store'
+    }
+    It 'si la portada llega, no se avisa aunque falle otra' {
+        Mock Get-StoreImagenes { [pscustomobject]@{ Titulo = 'Juego'; Imagenes = @{ Poster = @{ Uri = $buena }; SuperHeroArt = @{ Uri = $noLlega } } } }
+        (New-CaratulasSteam -Juego $juego -AppId 42 -GridDir $grid).SinRespuesta | Should -Be ''
+    }
+    It 'una imagen rota en su servidor (<Caso>) no es un fallo de la conexión: repetir no la arregla' -ForEach @(
+        @{ Caso = 'vacía' }, @{ Caso = 'no es una imagen' }
+    ) {
+        $mala = $(if ($Caso -eq 'vacía') { $vacia } else { $texto })
+        Mock Get-StoreImagenes { [pscustomobject]@{ Titulo = 'Juego'; Imagenes = @{ Poster = @{ Uri = $mala } } } }
+        $lineas = New-Object System.Collections.ArrayList
+        $r = New-CaratulasSteam -Juego $juego -AppId 42 -GridDir $grid -Log { param($m) [void]$lineas.Add($m) }
+        $r.SinRespuesta | Should -Be ''
+        ($lineas -join ' ') | Should -Match 'una imagen de Microsoft Store no se ha podido usar'
+    }
+    It 'un 404 tampoco' {
+        Mock Get-CodigoHttp { 404 }
+        Mock Get-StoreImagenes { [pscustomobject]@{ Titulo = 'Juego'; Imagenes = @{ Poster = @{ Uri = $noLlega } } } }
+        (New-CaratulasSteam -Juego $juego -AppId 42 -GridDir $grid).SinRespuesta | Should -Be ''
+    }
+}
+
+Describe 'Get-Alternativas cuando falla la Store' {
+    It 'lo dice en el registro, como con SteamGridDB' {
+        Mock Get-SgdbClave { $null }
+        Mock Invoke-RestMethod { throw 'sin red' }
+        $lineas = New-Object System.Collections.ArrayList
+        $r = Get-Alternativas -Ranura 'p' -Nombre 'Juego' -StoreId '9ABC' -Log { param($m) [void]$lineas.Add($m) }
+        @($r.Lista).Count | Should -Be 0
+        ($lineas -join ' ') | Should -Match 'la Store ha fallado: sin red'
     }
 }
 

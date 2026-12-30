@@ -86,6 +86,85 @@ Describe 'Get-Config / Set-ConfigValor' {
     }
 }
 
+Describe 'config.json que no se puede leer' {
+    BeforeEach {
+        Use-ConfigDePrueba
+        $script:Roto = '{ "SgdbClave": "mi-clave",, "ModoSencillo": true }'
+        $script:Bueno = '{ "SgdbClave": "mi-clave", "JuegosVistos": ["0123456789abcdef"], "JuegosElegidos": [' +
+                        '{ "Exe": "C:\\a.exe", "Opciones": "", "Fuente": "SteamGridDB", "Id": "1", "Titulo": "A" }] }'
+    }
+    It 'distingue <Estado> con <Caso>' -ForEach @(
+        @{ Caso = 'unos ajustes';     Estado = 'ok';    Texto = '{ "Uno": 1 }' }
+        @{ Caso = 'unos ajustes sin nada'; Estado = 'ok'; Texto = '{}' }
+        @{ Caso = 'un fichero vacío'; Estado = 'falta'; Texto = '' }
+        @{ Caso = 'solo espacios';    Estado = 'falta'; Texto = "  `r`n" }
+        @{ Caso = 'una coma de más';  Estado = 'roto';  Texto = '{ "Uno": 1,, }' }
+        @{ Caso = 'un corte a medias'; Estado = 'roto'; Texto = '{ "Uno": "a' }
+        @{ Caso = 'ceros (un apagón)'; Estado = 'roto'; Texto = "`0`0`0`0" }
+        @{ Caso = 'una lista';        Estado = 'roto';  Texto = '[1, 2]' }
+        @{ Caso = 'null';             Estado = 'roto';  Texto = 'null' }
+    ) {
+        Set-Json $Texto
+        (Read-ConfigFichero).Estado | Should -Be $Estado
+    }
+    It 'roto: guardar <Que> lanza y no toca el fichero' -ForEach @(
+        @{ Que = 'un ajuste';          Guardar = { Set-ConfigValor -Nombre 'ModoSencillo' -Valor $true } }
+        @{ Que = 'los juegos vistos';  Guardar = { Set-JuegosVistos -Huellas @('aaaaaaaaaaaaaaaa') } }
+        @{ Que = 'un juego elegido';   Guardar = { Set-JuegoElegido -Exe 'C:\b.exe' -Fuente 'SteamGridDB' -Id '2' } }
+        @{ Que = 'el olvido de uno';   Guardar = { Remove-JuegoElegido -Exe 'C:\a.exe' } }
+    ) {
+        Set-Json $script:Roto
+        $Guardar | Should -Throw '*no se puede leer*'
+        Get-Json | Should -BeExactly $script:Roto
+    }
+    It 'bloqueado por otro programa: guardar lanza, y al soltarlo está todo' {
+        Set-Json $script:Bueno
+        $otro = [IO.File]::Open($script:RutaCfg, 'Open', 'ReadWrite', 'None')
+        try {
+            (Read-ConfigFichero).Estado | Should -Be 'bloqueado'
+            (Get-Config).Count | Should -Be 0
+            { Set-JuegosVistos -Huellas @('aaaaaaaaaaaaaaaa') } | Should -Throw '*no se puede leer*'
+            Repair-Config | Should -Match 'No se han perdido'
+        } finally { $otro.Dispose() }
+        Get-Json | Should -BeExactly $script:Bueno
+        @(Get-ChildItem -LiteralPath (Split-Path $script:RutaCfg -Parent)).Count | Should -Be 1
+    }
+    # se lee vacio, se suelta y se guarda: la lista vacia no puede pisar la del fichero
+    It 'si se bloquea justo al elegir un juego, no se pierden los demás' {
+        Set-Json $script:Bueno
+        Mock Get-Config { @{} }
+        $null = Set-JuegoElegido -Exe 'C:\b.exe' -Fuente 'SteamGridDB' -Id '2' -Titulo 'B'
+        (Read-ConfigFichero).Valores['JuegosElegidos'].Titulo | Should -Be @('A', 'B')
+    }
+    It 'si se suelta mientras se reintenta, se lee' {
+        Set-Json $script:Bueno
+        $script:Otro = [IO.File]::Open($script:RutaCfg, 'Open', 'ReadWrite', 'None')
+        try {
+            Mock Start-Sleep { $script:Otro.Dispose() }
+            $r = Read-ConfigFichero
+        } finally { $script:Otro.Dispose() }
+        $r.Estado | Should -Be 'ok'
+        $r.Motivo | Should -Be ''
+        $r.Valores['SgdbClave'] | Should -Be 'mi-clave'
+    }
+    It 'Repair-Config aparta el roto entero, lo dice, y se puede volver a guardar' {
+        Set-Json $script:Roto
+        $aviso = Repair-Config
+        $copias = @(Get-ChildItem -LiteralPath (Split-Path $script:RutaCfg -Parent) -Filter 'config.json.roto-*')
+        $copias.Count | Should -Be 1
+        [IO.File]::ReadAllText($copias[0].FullName) | Should -BeExactly $script:Roto
+        $aviso | Should -Match ([regex]::Escape($copias[0].Name))
+        Set-ConfigValor -Nombre 'Uno' -Valor '1'
+        (Get-Config)['Uno'] | Should -Be '1'
+    }
+    It 'Repair-Config no hace nada si está bien o no hay fichero' {
+        Repair-Config | Should -BeExactly ''
+        Set-Json $script:Bueno
+        Repair-Config | Should -BeExactly ''
+        Get-Json | Should -BeExactly $script:Bueno
+    }
+}
+
 Describe 'Juegos elegidos a mano' {
     BeforeEach { Use-ConfigDePrueba }
 
@@ -237,6 +316,11 @@ Describe 'Juegos vistos (para marcar los nuevos)' {
         $v.Count | Should -Be 2
         $v.ContainsKey($a) | Should -BeTrue
         Get-Json | Should -Not -Match 'Alguien'
+    }
+    It 'suma las nuevas a las que ya hay en el fichero' {
+        Set-JuegosVistos -Huellas @('0123456789abcdef')
+        Set-JuegosVistos -Huellas @('fedcba9876543210')
+        (Get-JuegosVistos).Count | Should -Be 2
     }
     It 'con uno solo sigue siendo una lista en config.json' {
         Set-JuegosVistos -Huellas @('0123456789abcdef')

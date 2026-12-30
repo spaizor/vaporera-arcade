@@ -99,8 +99,9 @@ ones that need something go first:
 | Tag | Meaning | What to do |
 |---|---|---|
 | **NUEVO** | New: a game from Xbox / Game Pass, Epic, GOG or Ubisoft that wasn't there the last time you opened the app. | Add it, if you want. |
-| **CAMBIADO EN STEAM** | Changed: it's in Steam under its name but with another executable (the game was moved, or an update renamed its `.exe`), so the Steam shortcut no longer starts it. | Add it again, without *Reemplazar si ya existe*: the shortcut is updated in place. With *Añadir (N)* it keeps the artwork it had. |
+| **CAMBIADO EN STEAM** | Changed: it's in Steam under its name but with another executable (the game was moved, or an update renamed its `.exe`), so the Steam shortcut usually no longer starts it. | Add it again, without *Reemplazar si ya existe*: the shortcut is updated in place. If the old executable is still on disk (another launcher you added by hand, say), the app asks first; to keep both, change the name. With *Añadir (N)* it keeps the artwork it had. What you set in Steam (hidden, overlay, last played) is kept, and so are your launch options unless the game needs its own. |
 | **YA EN STEAM** | Already in Steam. | Nothing, or remove it. |
+| **EN STEAM DESDE OTRA TIENDA** | In Steam from another store: you own the same game in two stores and the one in Steam is the other one. | Nothing. To have both, change the name before adding it; to swap them, tick *Reemplazar si ya existe* ("replace if it already exists"). |
 | **NO INSTALADO** | Not installed: in Steam, but the game is gone. | Remove it (that's all it allows). |
 | **SOLO EN STEAM** | Only in Steam: not found by the search (added by hand or by another tool, or from an unticked box). | Remove it, if you no longer want it. |
 
@@ -174,6 +175,8 @@ full paths, installed game names and your Steam profile id: review it before sha
   Steam, the app can't tell it's the same game and the old shortcut shows up on its own.
 - Steam has to be closed to edit `shortcuts.vdf`. The app closes it itself and cancels without
   changing anything if Steam doesn't close within 40 seconds.
+- When Steam closes, it also closes the games started from it. If one is running, the app warns
+  you and asks before going on. Xbox / Game Pass games aren't listed: Steam leaves them open.
 - The controller has to be XInput (Xbox or compatible). PlayStation and Switch controllers
   work through Steam Input or tools like DS4Windows.
 

@@ -76,7 +76,8 @@ acceso directo, de modo que el juego aparece en Big Picture como uno más.
    ```
 
    Las mismas opciones valen con el `.cmd` (`CrearAccesoDirecto.cmd -Escritorio`), y con
-   `-Quitar` se borran los accesos directos creados.
+   `-Quitar` se borran los accesos directos creados, estén en la carpeta, en el Escritorio o en
+   el menú Inicio. Si alguno es de otra copia de la aplicación, no lo toca y te lo dice.
 
    > Es el `.cmd` y no el `.ps1` porque **Windows no ejecuta los `.ps1` con doble
    > clic**: los abre en un editor. El `.cmd` solo llama al script de al lado.
@@ -148,7 +149,8 @@ en segundo plano (se cancela con el mismo botón que *1. Preparar carátulas*); 
 tengas en la vista previa usa las imágenes que hayas elegido en ella, y el seleccionado, el
 nombre y las opciones que hayas escrito. Los que tengan un juego elegido a mano se preparan
 con él. Los que ya están en Steam se saltan, salvo que marques *Reemplazar si ya existe*; los
-**CAMBIADO EN STEAM** se actualizan siempre, con las carátulas que ya tenían. Si
+**CAMBIADO EN STEAM** se actualizan, con las carátulas que ya tenían (si el ejecutable viejo sigue
+en el disco, preguntando antes; los que dejes como están no impiden añadir los demás). Si
 uno falla, los demás siguen, y al final el registro muestra un resumen. Marcar un juego no lo
 selecciona.
 
@@ -158,7 +160,9 @@ Casillas de la parte inferior:
   todo ha ido bien, la aplicación se cierra, también al quitar, porque Big Picture la taparía.
   Si algo falla, se queda abierta para que veas qué ha pasado.
 - **Reemplazar si ya existe:** sobrescribe el acceso directo si ya había uno con el mismo
-  nombre o el mismo ejecutable.
+  nombre o el mismo ejecutable. Se escribe de cero: si en Steam le habías puesto opciones de
+  lanzamiento o lo habías ocultado, se pierde. Si es el mismo juego en otra tienda, el nuevo
+  sustituye al otro.
 
 La aplicación recuerda para la próxima vez *Reabrir Steam en Big Picture*, *Apps de la Store*,
 *Programas recientes* y el *Origen de las carátulas*. *Reemplazar si ya existe* no: se queda
@@ -172,8 +176,9 @@ algo van arriba:
 | Marca | Qué quiere decir | Qué hacer |
 |---|---|---|
 | **NUEVO** | Un juego de Xbox / Game Pass, Epic, GOG o Ubisoft que no estaba la última vez que abriste la aplicación. La marca dura hasta que la cierras. | Añadirlo, si quieres. |
-| **CAMBIADO EN STEAM** | Está en Steam con su nombre, pero con otro ejecutable: el juego se ha movido de carpeta o de disco, o una actualización le ha cambiado el `.exe`. El acceso directo de Steam ya no lo arranca. | Añadirlo otra vez, sin marcar *Reemplazar si ya existe*: se actualiza en su sitio. Con *Añadir marcados* conserva las carátulas que ya tenía (también las elegidas a mano), sin descargar nada. |
+| **CAMBIADO EN STEAM** | Está en Steam con su nombre, pero con otro ejecutable: el juego se ha movido de carpeta o de disco, o una actualización le ha cambiado el `.exe`. Lo normal es que el acceso directo de Steam ya no lo arranque. | Añadirlo otra vez, sin marcar *Reemplazar si ya existe*: se actualiza en su sitio. Si el ejecutable viejo sigue en el disco (otro lanzador que añadiste a mano, por ejemplo), antes te pregunta; para tener los dos, cámbiale el nombre. Con *Añadir marcados* conserva las carátulas que ya tenía (también las elegidas a mano), sin descargar nada. Lo que le hubieras puesto en Steam (oculto, overlay, última partida) se conserva; las opciones de lanzamiento, también, salvo que el juego necesite las suyas. |
 | **YA EN STEAM** | Ya está. | Nada, o quitarlo. |
+| **EN STEAM DESDE OTRA TIENDA** | Tienes el mismo juego en dos tiendas y el que está en Steam es el otro. | Nada. Si quieres los dos, cámbiale el nombre antes de añadirlo; si quieres este en lugar del otro, marca *Reemplazar si ya existe*. |
 | **NO INSTALADO** | Está en Steam, pero el juego ya no está: su ejecutable no existe, o es de Epic o de Ubisoft y no sale en la búsqueda. | Quitarlo (solo se puede quitar). |
 | **SOLO EN STEAM** | Está en Steam, pero no sale en la búsqueda: lo añadiste a mano o con otro programa, o es de una casilla quitada (*Apps de la Store*, *Programas recientes*). | Quitarlo, si ya no lo quieres (solo se puede quitar). |
 
@@ -258,7 +263,7 @@ Por orden de preferencia:
 Cuando se busca por el nombre, se compara el título de cada resultado con el del juego y se
 descarta el que no cuadre, en vez de quedarse con el primero: buscar el ejecutable `obs64` no
 trae la carátula de otro programa, y buscar `Forza Horizon 5` no devuelve la de `Forza
-Horizon 6`. Lo descartado queda anotado en el registro. El precio es que un juego cuyo nombre
+Horizon 6`, ni buscar `Portal` la de `Portal 2`. Lo descartado queda anotado en el registro. El precio es que un juego cuyo nombre
 detectado no se parece al real (un programa reciente sale con el nombre de su ejecutable) se
 queda con las imágenes que trae instaladas; para esos casos está **Elegir otro juego…** en la
 vista previa, y lo que elijas ahí se recuerda.
@@ -318,6 +323,9 @@ Son limitaciones de Steam y de cada plataforma, no de esta aplicación:
 - **Steam tiene que cerrarse** para modificar `shortcuts.vdf`; si no, lo sobrescribe al salir.
   La aplicación lo cierra sola y espera hasta 40 segundos. Si no se cierra, cancela la operación
   sin tocar nada.
+- **Al cerrarse, Steam cierra también los juegos abiertos desde él.** Si hay alguno, la aplicación
+  lo dice y pregunta antes de seguir, para que no pierdas la partida. Los de Xbox / Game Pass no
+  salen en ese aviso porque Steam no los cierra: siguen abiertos.
 - **El mando tiene que ser XInput** (de Xbox o compatible). Los de PlayStation o Switch
   funcionan a través de Steam Input o de programas como DS4Windows.
 
@@ -352,6 +360,8 @@ que después pulses una imagen de la vista previa para elegir otra.
   con el botón **Olvidar**. Además, si la usaste por última vez en el modo sencillo, cómo
   dejaste las casillas y el origen de las carátulas, y una huella de cada juego de las tiendas
   que ha visto (16 caracteres sacados de su ejecutable, sin la ruta), para marcar los nuevos.
+  Si el fichero se daña, al abrir la aplicación se aparta como `config.json.roto-<fecha>` en la
+  misma carpeta (con lo que tuviera, también la clave) y se empieza uno nuevo.
 - `%LOCALAPPDATA%\VaporeraArcade\vaporera-arcade.log`: el registro de actividad. Contiene
   **rutas completas** (que incluyen tu nombre de usuario de Windows), los nombres de los juegos
   que tienes instalados y el **identificador de tu perfil de Steam**. Míralo antes de pegarlo
@@ -367,7 +377,7 @@ que después pulses una imagen de la vista previa para elegir otra.
 **Desinstalar del todo:**
 
 1. Borra la carpeta de la aplicación. Si creaste accesos directos en el Escritorio o en el
-   menú Inicio, quítalos antes con `CrearAccesoDirecto.cmd -Quitar -Escritorio -MenuInicio`.
+   menú Inicio, quítalos antes con `CrearAccesoDirecto.cmd -Quitar`.
 2. Borra `%LOCALAPPDATA%\VaporeraArcade` (ajustes, clave y registro).
 3. Borra `%TEMP%\VaporeraArcade` (imágenes temporales).
 4. Si además quieres deshacer lo hecho en Steam, quita los juegos añadidos antes de borrar la
@@ -456,6 +466,11 @@ instalar la versión 5.
 
 ## Historial de versiones
 
+- **1.3** (30-12-2026): el mismo juego en dos tiendas ya no se confunde con uno que ha cambiado
+  de sitio (marca nueva: EN STEAM DESDE OTRA TIENDA). Avisa antes de cerrar Steam si hay un
+  juego abierto desde él, y antes de sustituir un acceso directo que aún puede arrancar. Al
+  actualizar un juego se conserva lo que le hubieras puesto en Steam. Las carátulas aciertan
+  más, y si falla la conexión lo dice. Unos ajustes dañados se apartan en vez de perderse.
 - **1.2** (08-10-2026): la lista marca los juegos nuevos desde la última vez, los que han
   cambiado de ruta y ya no arrancan desde Steam (se arreglan añadiéndolos otra vez, con sus
   carátulas) y los accesos directos de juegos que ya no están instalados, para quitarlos. Se

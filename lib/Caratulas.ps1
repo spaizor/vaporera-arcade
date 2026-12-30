@@ -103,6 +103,21 @@ function Get-DistanciaEdicion {
     return $prev[$m]
 }
 
+# Los numeros romanos sueltos, en cifras. El I no esta (en ingles es 'yo') y la primera palabra
+# no se toca: 'V Rising' y 'X-COM' no van por el 5 ni por el 10.
+$NumerosRomanos = @{ ii = 2; iii = 3; iv = 4; v = 5; vi = 6; vii = 7; viii = 8; ix = 9; x = 10; xi = 11; xii = 12
+                     xiii = 13; xiv = 14; xv = 15; xvi = 16; xvii = 17; xviii = 18; xix = 19; xx = 20 }
+
+# $Titulo ya normalizado (Get-TituloNormalizado)
+function ConvertTo-TituloEnCifras {
+    param([string]$Titulo)
+    $palabras = @($Titulo -split ' ')
+    for ($i = 1; $i -lt $palabras.Count; $i++) {
+        if ($NumerosRomanos.ContainsKey($palabras[$i])) { $palabras[$i] = [string]$NumerosRomanos[$palabras[$i]] }
+    }
+    return ($palabras -join ' ')
+}
+
 # 0 = no tienen nada que ver, 1 = es el mismo titulo
 function Get-ParecidoTitulo {
     param([string]$Buscado, [string]$Candidato)
@@ -112,14 +127,29 @@ function Get-ParecidoTitulo {
     if ($a -eq $b) { return 1 }
     # el numero de la saga manda: 'Forza Horizon 5' y 'Forza Horizon 6' se diferencian en una
     # letra y la distancia sola los daba por el mismo juego (0,93). Si los dos titulos llevan
-    # numero y no es el mismo, son juegos distintos. Si solo lo lleva uno ('Sea of Thieves' y
-    # 'Sea of Thieves: 2026 Edition') suele ser la edicion: que decida la distancia.
-    $na = @([regex]::Matches($a, '\d+') | ForEach-Object { $_.Value })
-    $nb = @([regex]::Matches($b, '\d+') | ForEach-Object { $_.Value })
+    # numero (en cifras o en romanos) y no es el mismo, son juegos distintos.
+    $ca = ConvertTo-TituloEnCifras $a
+    $cb = ConvertTo-TituloEnCifras $b
+    $na = @([regex]::Matches($ca, '\d+') | ForEach-Object { $_.Value })
+    $nb = @([regex]::Matches($cb, '\d+') | ForEach-Object { $_.Value })
     if ($na.Count -and $nb.Count -and (($na -join ' ') -ne ($nb -join ' '))) { return 0 }
-    $max = [Math]::Max($a.Length, $b.Length)
-    $p = 1 - ((Get-DistanciaEdicion -A $a -B $b) / $max)
-    if ($p -lt 0) { $p = 0 }
+    # la mejor de las dos formas: 'Final Fantasy VII' y 'Final Fantasy 7' son el mismo. Nunca 1,
+    # que es solo para el titulo exacto y va siempre delante: 'Mega Man X' no es 'Mega Man 10'.
+    $p = 0.0   # con decimales: con un 0 entero, Max elige la version de enteros y redondea
+    foreach ($par in @(@($a, $b), @($ca, $cb))) {
+        $max = [Math]::Max($par[0].Length, $par[1].Length)
+        $p = [Math]::Max($p, 1.0 - ((Get-DistanciaEdicion -A $par[0] -B $par[1]) / $max))
+    }
+    $p = [Math]::Min($p, 0.99)
+    # Si solo uno lleva numero y va al final, es otra entrega ('Portal' y 'Portal 2'), salvo que
+    # sea un anio ('Sea of Thieves: 2026 Edition') o el 1. Se queda justo por debajo del corte, y
+    # no en 0, para que al elegir el juego a mano siga saliendo arriba.
+    if ([bool]$na.Count -ne [bool]$nb.Count) {
+        $conNumero = $(if ($na.Count) { $ca } else { $cb })
+        if ($conNumero -match ' (\d+)$' -and $Matches[1] -notmatch '^(1|(19|20)\d\d)$') {
+            $p = [Math]::Min($p, $MinParecidoTitulo - 0.01)
+        }
+    }
     return [Math]::Round($p, 3)
 }
 
@@ -177,15 +207,22 @@ function Invoke-StoreConMercado {
     }
 }
 
+# $Fallos (aqui y en las demas que lo reciben): una tabla donde apuntar las webs que han
+# fallado, para distinguir "no tiene el juego" de "no ha contestado". Clave, el nombre de la web.
+
 # La ficha del producto en el catalogo, o $null si no responde
 function Get-StoreProducto {
-    param([Parameter(Mandatory)][string]$StoreId)
+    param([Parameter(Mandatory)][string]$StoreId, [hashtable]$Fallos = $null)
     Initialize-Tls
     $plantilla = "https://displaycatalog.mp.microsoft.com/v7.0/products/$([uri]::EscapeDataString($StoreId))" +
                  '?market={0}&languages={2}&fieldsTemplate=Details'
     try {
         $r = Invoke-StoreConMercado -Plantilla $plantilla -Cabeceras @{ 'MS-CV' = 'VaporeraArcade.1' } -Segundos 25
-    } catch { return $null }
+    } catch {
+        # un 400 o un 404 es que no conoce el producto: eso no es un fallo
+        if ($null -ne $Fallos -and (Get-CodigoHttp $_) -notin @(400, 404)) { $Fallos['Microsoft Store'] = $_.Exception.Message }
+        return $null
+    }
     return $r.Product
 }
 
@@ -208,8 +245,8 @@ function Get-StoreListaImagenes {
 }
 
 function Get-StoreImagenes {
-    param([Parameter(Mandatory)][string]$StoreId)
-    $prod = Get-StoreProducto -StoreId $StoreId
+    param([Parameter(Mandatory)][string]$StoreId, [hashtable]$Fallos = $null)
+    $prod = Get-StoreProducto -StoreId $StoreId -Fallos $Fallos
     if (-not $prod) { return $null }
     $imgs = @{}
     foreach ($im in @(Get-StoreListaImagenes $prod)) {
@@ -230,8 +267,14 @@ function Get-StoreImagenes {
 # Resultados de la busqueda con su parecido, de mas a menos.
 # Devuelve la lista entera a proposito: la vista previa tiene que poder
 # ofrecer los demas candidatos cuando el elegido no sea el que toca.
+# No lanza: si la Store falla lo dice por -Log, lo apunta en $Fallos y devuelve lo que tenga.
 function Get-StoreCandidatos {
-    param([Parameter(Mandatory)][string]$Nombre)
+    param(
+        [Parameter(Mandatory)][string]$Nombre,
+        [hashtable]$Fallos = $null,
+        [scriptblock]$Log = $null
+    )
+    function Registrar($m) { if ($Log) { & $Log $m | Out-Null } }
     Initialize-Tls
     # escapado no lleva llaves (quedan como %7B), que romperian el -f de la plantilla
     $q = [uri]::EscapeDataString($Nombre)
@@ -251,7 +294,10 @@ function Get-StoreCandidatos {
                 Parecido = (Get-ParecidoTitulo -Buscado $Nombre -Candidato ([string]$res.Title))
             }
         }
-    } catch { }
+    } catch {
+        Registrar "  la Store ha fallado: $($_.Exception.Message)"
+        if ($null -ne $Fallos) { $Fallos['Microsoft Store'] = $_.Exception.Message }
+    }
     # a igual parecido, antes un juego que una aplicacion
     return @($lista | Sort-Object @{ Expression = 'Parecido'; Descending = $true }, @{ Expression = 'EsJuego'; Descending = $true })
 }
@@ -260,10 +306,12 @@ function Find-StoreId {
     param(
         [Parameter(Mandatory)][string]$Nombre,
         [double]$MinParecido = $MinParecidoTitulo,
+        [hashtable]$Fallos = $null,
         [scriptblock]$Log = $null
     )
     function Registrar($m) { if ($Log) { & $Log $m | Out-Null } }
-    $cand = Get-StoreCandidatos -Nombre $Nombre
+    # con @(): un solo resultado llega suelto, y un pscustomobject no tiene .Count en la 5.1
+    $cand = @(Get-StoreCandidatos -Nombre $Nombre -Fallos $Fallos -Log $Log)
     if (-not $cand.Count) { return $null }
     $mejor = $cand[0]
     if ($mejor.Parecido -lt $MinParecido) {
@@ -347,7 +395,7 @@ function Get-CandidatosJuego {
     )
     function Registrar($m) { if ($Log) { & $Log $m | Out-Null } }
     $lista = @()
-    foreach ($c in @(Get-StoreCandidatos -Nombre $Nombre)) {
+    foreach ($c in @(Get-StoreCandidatos -Nombre $Nombre -Log $Log)) {
         $det = @()
         if ($c.Editor) { $det += $c.Editor }
         if (-not $c.EsJuego) { $det += 'no es un juego' }
@@ -383,7 +431,7 @@ function Find-SgdbId {
         [scriptblock]$Log = $null
     )
     function Registrar($m) { if ($Log) { & $Log $m | Out-Null } }
-    $cand = Get-SgdbCandidatos -Nombre $Nombre -Cabeceras $Cabeceras
+    $cand = @(Get-SgdbCandidatos -Nombre $Nombre -Cabeceras $Cabeceras)   # con @(), como en Find-StoreId
     if (-not $cand.Count) { Registrar "  SteamGridDB no conoce '$Nombre'"; return $null }
     $mejor = $cand[0]
     if ($mejor.Parecido -lt $MinParecido) {
@@ -442,6 +490,7 @@ function Get-SgdbImagenes {
         [Parameter(Mandatory)][string]$Nombre,
         [string]$SgdbId = '',
         [double]$MinParecido = $MinParecidoTitulo,
+        [hashtable]$Fallos = $null,
         [scriptblock]$Log = $null
     )
     function Registrar($m) { if ($Log) { & $Log $m | Out-Null } }
@@ -462,6 +511,7 @@ function Get-SgdbImagenes {
         return $res
     } catch {
         Registrar "  SteamGridDB ha fallado: $($_.Exception.Message)"
+        if ($null -ne $Fallos) { $Fallos['SteamGridDB'] = $_.Exception.Message }
         return $null
     }
 }
@@ -478,7 +528,12 @@ function Get-BytesDesdeUrl {
     try {
         $wc.Headers.Add('User-Agent','Mozilla/5.0')
         try { $bytes = $wc.DownloadData($Url) }
-        catch { throw "No he podido descargar la imagen ($($_.Exception.GetBaseException().Message))." }
+        catch {
+            # con la WebException dentro: es lo que distingue no llegar a la web de una imagen rota
+            $web = $_.Exception
+            while ($web.InnerException -and $web -isnot [System.Net.WebException]) { $web = $web.InnerException }
+            throw (New-Object System.Exception("No he podido descargar la imagen ($($_.Exception.GetBaseException().Message)).", $web))
+        }
         if (-not $bytes -or $bytes.Length -eq 0) { throw 'La web ha devuelto la imagen vacía: parece rota en su servidor.' }
         return ,$bytes
     } finally { $wc.Dispose() }
@@ -491,9 +546,27 @@ function Get-BitmapDesdeBytes {
     return [System.Drawing.Bitmap]::FromStream($ms)
 }
 
+# $null si no se puede, y lo dice por -Log. En $Fallos solo se apunta $Web si no se ha podido
+# descargar: una imagen rota en su servidor, o que ya no esta (404), sigue igual al repetir.
 function Get-BitmapDesdeUrl {
-    param([Parameter(Mandatory)][string]$Url)
-    try { return (Get-BitmapDesdeBytes (Get-BytesDesdeUrl $Url)) } catch { return $null }
+    param(
+        [Parameter(Mandatory)][string]$Url,
+        [string]$Web = 'la web',
+        [hashtable]$Fallos = $null,
+        [scriptblock]$Log = $null
+    )
+    $mensaje = ''
+    try {
+        $bytes = Get-BytesDesdeUrl $Url
+        try { return (Get-BitmapDesdeBytes $bytes) } catch { $mensaje = 'Lo descargado no es una imagen que se pueda leer.' }
+    } catch {
+        $mensaje = $_.Exception.Message
+        $causa = $_.Exception.InnerException
+        if ($null -ne $Fallos -and $causa -is [System.Net.WebException] -and
+            (Get-CodigoHttp ([pscustomobject]@{ Exception = $causa })) -notin @(400, 404)) { $Fallos[$Web] = $causa.Message }
+    }
+    if ($Log) { & $Log "  una imagen de $Web no se ha podido usar: $mensaje" | Out-Null }
+    return $null
 }
 
 # El fotograma mas grande de un .ico. GDI+ (FromStream) no elige el mas grande: con los de GOG
@@ -757,6 +830,9 @@ function New-CaratulasSteam {
     # Con lo que se busca en SteamGridDB (y luego en la galeria). Con el juego de la Store
     # elegido a mano, su titulo: el nombre es justo lo que no encontraba nada.
     $busqueda = $NombreFinal
+    $fallos = @{}
+    $deStore = @{ Web = 'Microsoft Store'; Fallos = $fallos; Log = $Log }
+    $deSgdb  = @{ Web = 'SteamGridDB'; Fallos = $fallos; Log = $Log }
 
     # 1) Microsoft Store
     $storeId = $null
@@ -770,25 +846,25 @@ function New-CaratulasSteam {
         $storeId = $Juego.StoreId
         if (-not $storeId) {
             Registrar "Buscando '$NombreFinal' en el catálogo de la Store..."
-            $storeId = Find-StoreId -Nombre $NombreFinal -Log $Log
+            $storeId = Find-StoreId -Nombre $NombreFinal -Fallos $fallos -Log $Log
             if ($storeId) { Registrar "  encontrado StoreId $storeId" }
         }
     }
     if ($storeId) {
         Registrar "Descargando carátulas oficiales de la Store ($storeId)..."
-        $cat = Get-StoreImagenes -StoreId $storeId
+        $cat = Get-StoreImagenes -StoreId $storeId -Fallos $fallos
         if ($cat -and $StoreIdElegido -and $cat.Titulo) { $busqueda = [string]$cat.Titulo }
         if ($cat) {
             $im = $cat.Imagenes
-            if ($im['Poster'])        { $poster  = Get-BitmapDesdeUrl $im['Poster'].Uri }
-            if (-not $poster -and $im['BrandedKeyArt']) { $poster = Get-BitmapDesdeUrl $im['BrandedKeyArt'].Uri }
+            if ($im['Poster'])        { $poster  = Get-BitmapDesdeUrl $im['Poster'].Uri @deStore }
+            if (-not $poster -and $im['BrandedKeyArt']) { $poster = Get-BitmapDesdeUrl $im['BrandedKeyArt'].Uri @deStore }
             # TitledHeroArt es la capsula y, si no hay SuperHeroArt, tambien el hero: se baja
             # una sola vez y se reutiliza el mismo bitmap (antes se descargaba dos veces)
-            if ($im['TitledHeroArt']) { $capsule = Get-BitmapDesdeUrl $im['TitledHeroArt'].Uri }
-            if ($im['SuperHeroArt'])  { $hero    = Get-BitmapDesdeUrl $im['SuperHeroArt'].Uri }
+            if ($im['TitledHeroArt']) { $capsule = Get-BitmapDesdeUrl $im['TitledHeroArt'].Uri @deStore }
+            if ($im['SuperHeroArt'])  { $hero    = Get-BitmapDesdeUrl $im['SuperHeroArt'].Uri @deStore }
             if (-not $hero)           { $hero    = $capsule }
-            if ($im['Logo'])          { $logo    = Get-BitmapDesdeUrl $im['Logo'].Uri }
-            if (-not $logo -and $im['BoxArt']) { $logo = Get-BitmapDesdeUrl $im['BoxArt'].Uri }
+            if ($im['Logo'])          { $logo    = Get-BitmapDesdeUrl $im['Logo'].Uri @deStore }
+            if (-not $logo -and $im['BoxArt']) { $logo = Get-BitmapDesdeUrl $im['BoxArt'].Uri @deStore }
             if ($poster -or $hero) { $origen = 'Microsoft Store (oficial)' }
         } else { Registrar '  el catálogo no ha respondido' }
     }
@@ -798,13 +874,13 @@ function New-CaratulasSteam {
     if (-not $poster -and ($SgdbIdElegido -or $OrigenArte -eq 'Automatico' -or $OrigenArte -eq 'SteamGridDB')) {
         if ($SgdbIdElegido) { Registrar "Descargando de SteamGridDB ($SgdbIdElegido)..." }
         else { Registrar "Buscando '$busqueda' en SteamGridDB..." }
-        $sg = Get-SgdbImagenes -Nombre $busqueda -SgdbId $SgdbIdElegido -Log $Log
+        $sg = Get-SgdbImagenes -Nombre $busqueda -SgdbId $SgdbIdElegido -Fallos $fallos -Log $Log
         if ($sg) {
             $sgdbId = $sg['Id']
-            if ($sg['Poster'])  { $poster  = Get-BitmapDesdeUrl $sg['Poster'] }
-            if ($sg['Hero'])    { $hero    = Get-BitmapDesdeUrl $sg['Hero'] }
-            if ($sg['Capsule']) { $capsule = Get-BitmapDesdeUrl $sg['Capsule'] }
-            if ($sg['Logo'])    { $logo    = Get-BitmapDesdeUrl $sg['Logo']; $logoDeSgdb = [bool]$logo }
+            if ($sg['Poster'])  { $poster  = Get-BitmapDesdeUrl $sg['Poster'] @deSgdb }
+            if ($sg['Hero'])    { $hero    = Get-BitmapDesdeUrl $sg['Hero'] @deSgdb }
+            if ($sg['Capsule']) { $capsule = Get-BitmapDesdeUrl $sg['Capsule'] @deSgdb }
+            if ($sg['Logo'])    { $logo    = Get-BitmapDesdeUrl $sg['Logo'] @deSgdb; $logoDeSgdb = [bool]$logo }
             if ($poster) { $origen = 'SteamGridDB' }
         }
     }
@@ -879,8 +955,15 @@ function New-CaratulasSteam {
         if ($bm -and -not $sueltos.Contains($bm)) { [void]$sueltos.Add($bm); $bm.Dispose() }
     }
     Registrar "Carátulas generadas desde: $origen"
+    # Las webs que han fallado, solo si se ha quedado sin portada y se ha compuesto: si la otra
+    # la tenia, da igual. Vacio si todo ha ido bien o si ninguna conocia el juego.
+    $sinRespuesta = ''
+    if (-not $poster -and $fallos.Count) {
+        $sinRespuesta = (@($fallos.Keys | Sort-Object) -join ' y ')
+        Registrar "  ojo: ha fallado la conexión con $sinRespuesta; puede que haya carátulas mejores"
+    }
     return [pscustomobject]@{ Origen = $origen; Rutas = $rutas; StoreId = $storeId; SgdbId = $sgdbId; IconoDe = $iconoDe
-                              Busqueda = $busqueda }
+                              Busqueda = $busqueda; SinRespuesta = $sinRespuesta }
 }
 
 # Si el juego elegido a mano que hay guardado (config.json) se puede usar con el origen del
@@ -924,13 +1007,14 @@ function Get-StoreAlternativas {
     param(
         [string]$StoreId,
         [Parameter(Mandatory)][ValidateSet('p','cap','hero','logo')][string]$Ranura,
-        $Producto = $null
+        $Producto = $null,
+        [hashtable]$Fallos = $null
     )
     $props = $StorePropositos[$Ranura]
     if (-not $props.Count) { return @() }
     if (-not $Producto) {
         if (-not $StoreId) { return @() }
-        $Producto = Get-StoreProducto -StoreId $StoreId
+        $Producto = Get-StoreProducto -StoreId $StoreId -Fallos $Fallos
         if (-not $Producto) { return @() }
     }
     $todas = @(Get-StoreListaImagenes $Producto)
@@ -960,7 +1044,9 @@ function Get-Alternativas {
     function Registrar($m) { if ($Log) { & $Log $m | Out-Null } }
     $lista = @()
     if ($StoreId -and $StorePropositos[$Ranura].Count) {
-        $lista += @(Get-StoreAlternativas -StoreId $StoreId -Ranura $Ranura)
+        $fallos = @{}
+        $lista += @(Get-StoreAlternativas -StoreId $StoreId -Ranura $Ranura -Fallos $fallos)
+        if ($fallos.Count) { Registrar "  la Store ha fallado: $($fallos['Microsoft Store'])" }
     }
     $clave = Get-SgdbClave
     if (-not $clave) {

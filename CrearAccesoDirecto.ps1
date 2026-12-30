@@ -12,7 +12,8 @@
 #
 #  Uso:  powershell -ExecutionPolicy Bypass -File .\CrearAccesoDirecto.ps1
 #        ... -Escritorio -MenuInicio    tambien en esos sitios
-#        ... -Quitar                    borra los accesos directos
+#        ... -Quitar                    borra los de esta copia, esten
+#                                       en el sitio que esten
 # =====================================================================
 param(
     [switch]$Escritorio,
@@ -41,18 +42,36 @@ function Get-PowerShellExe {
 }
 
 # Las tres carpetas donde puede ir el acceso directo. La de la aplicacion
-# siempre; las otras dos solo si se piden.
+# siempre; las otras dos solo si se piden, o con -Todas (para quitar).
+# Pedida dice si se ha nombrado: la de la aplicacion cuenta como tal.
 function Get-Ubicaciones {
-    $lista = @([pscustomobject]@{ Sitio = 'la carpeta de la aplicación'; Ruta = $Raiz })
-    if ($Escritorio) {
+    param([switch]$Todas)
+    $lista = @([pscustomobject]@{ Sitio = 'la carpeta de la aplicación'; Ruta = $Raiz; Pedida = $true })
+    if ($Escritorio -or $Todas) {
         $d = [Environment]::GetFolderPath('Desktop')
-        if ($d) { $lista += [pscustomobject]@{ Sitio = 'el Escritorio'; Ruta = $d } }
+        if ($d) { $lista += [pscustomobject]@{ Sitio = 'el Escritorio'; Ruta = $d; Pedida = [bool]$Escritorio } }
     }
-    if ($MenuInicio) {
+    if ($MenuInicio -or $Todas) {
         $m = [Environment]::GetFolderPath('Programs')
-        if ($m) { $lista += [pscustomobject]@{ Sitio = 'el menú Inicio'; Ruta = $m } }
+        if ($m) { $lista += [pscustomobject]@{ Sitio = 'el menú Inicio'; Ruta = $m; Pedida = [bool]$MenuInicio } }
     }
     return $lista
+}
+
+# La carpeta de la otra copia de la aplicacion a la que lleva un acceso
+# directo, o '' si es de esta o de una que ya no existe (se borro o se
+# movio). Si no se puede leer, '?': no se sabe de quien es.
+function Get-OtraCopia {
+    param([string]$Lnk)
+    try {
+        $sh = New-Object -ComObject WScript.Shell
+        $argumentos = [string]$sh.CreateShortcut($Lnk).Arguments
+        [void][Runtime.InteropServices.Marshal]::ReleaseComObject($sh)
+    } catch { return '?' }
+    if ($argumentos -notmatch '-File "([^"]+)"') { return '?' }
+    $script = $matches[1]
+    if ($script -eq $Destino -or -not (Test-Path -LiteralPath $script)) { return '' }
+    return (Split-Path $script -Parent)
 }
 
 if (-not (Test-Path -LiteralPath $Destino)) {
@@ -65,20 +84,31 @@ if (-not (Test-Path -LiteralPath $Destino)) {
 #  Quitar
 # ---------------------------------------------------------------------
 if ($Quitar) {
-    $n = 0
-    foreach ($u in (Get-Ubicaciones)) {
+    $encontrados = 0
+    foreach ($u in (Get-Ubicaciones -Todas)) {
         $lnk = Join-Path $u.Ruta $Nombre
         if (Test-Path -LiteralPath $lnk) {
+            $encontrados++
+            # en un sitio que no se ha nombrado puede estar el de otra copia
+            if (-not $u.Pedida) {
+                $otra = Get-OtraCopia $lnk
+                if ($otra) {
+                    $deQuien = $(if ($otra -eq '?') { 'no sé a qué copia de la aplicación lleva' } else { "es de otra copia, la de $otra" })
+                    $opcion = $(if ($u.Sitio -eq 'el Escritorio') { '-Escritorio' } else { '-MenuInicio' })
+                    Write-Host "Dejo el acceso directo que hay en $($u.Sitio): $deQuien." -ForegroundColor Yellow
+                    Write-Host "Para quitarlo también: CrearAccesoDirecto.cmd -Quitar $opcion"
+                    continue
+                }
+            }
             try {
                 Remove-Item -LiteralPath $lnk -Force
                 Write-Host "Quitado el acceso directo en $($u.Sitio)." -ForegroundColor Green
-                $n++
             } catch {
                 Write-Host "No he podido borrar $lnk : $($_.Exception.Message)" -ForegroundColor Red
             }
         }
     }
-    if ($n -eq 0) { Write-Host "No había ningún acceso directo que quitar." }
+    if ($encontrados -eq 0) { Write-Host "No había ningún acceso directo que quitar." }
     Write-Host ""
     Write-Host "Recuerda que los ajustes y el registro siguen en %LOCALAPPDATA%\VaporeraArcade."
     exit 0

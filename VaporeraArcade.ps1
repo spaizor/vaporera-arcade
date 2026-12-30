@@ -12,7 +12,7 @@ $ErrorActionPreference = 'Stop'
 # Version de la aplicacion. Sale en el titulo de la ventana, junto al nombre de la cabecera, en
 # la primera linea del registro y en el historial del README.md: los cuatro tienen que ir
 # sincronizados. El XAML es una cadena literal y no interpola: la ventana la pone por codigo.
-$AppVersion = '1.2'
+$AppVersion = '1.3'
 
 $Raiz = Split-Path -Parent $MyInvocation.MyCommand.Path
 $TempDir = Join-Path $env:TEMP 'VaporeraArcade'
@@ -188,6 +188,8 @@ function Invoke-AnadirJuego {
         [Parameter(Mandatory)][string]$Nombre,
         [Parameter(Mandatory)]$Steam,
         [switch]$Reemplazar,
+        [switch]$Actualizar,        # ha cambiado de exe: se pone al dia su entrada (Get-PlanAlta)
+        [object[]]$Otros = @(),     # los juegos detectados, por si la entrada es de otra tienda
         [switch]$AbrirBigPicture,
         [switch]$NoReabrirSteam,
         [hashtable]$CaratulasListas = $null,
@@ -205,12 +207,11 @@ function Invoke-AnadirJuego {
     Registrar "AppId  : $appId"
 
     # el duplicado se mira antes de cerrar Steam: si no hay nada que escribir, no se cierra
-    if (-not $Reemplazar) {
-        $dup = Test-ShortcutDuplicado -RutaVdf $Steam.Shortcuts -Nombre $Nombre -Exe $Juego.Exe -LaunchOptions $Juego.LaunchOptions
-        if ($null -ne $dup) {
-            Registrar "Ya existe un acceso directo igual (entrada $dup). No se ha tocado nada."
-            return [pscustomobject]@{ Ok = $false; AppId = $appId; Motivo = 'duplicado'; CaratulasOk = $false }
-        }
+    $comoAnadir = @{ Otros = $Otros; Reemplazar = $Reemplazar; Actualizar = $Actualizar }
+    $plan = Get-PlanAltaDeFichero -RutaVdf $Steam.Shortcuts -Juego $Juego -Nombre $Nombre @comoAnadir
+    if ($plan.Que -eq 'duplicado') {
+        Registrar "Ya existe un acceso directo igual (entrada $($plan.Entrada.Indice)). No se ha tocado nada."
+        return [pscustomobject]@{ Ok = $false; AppId = $appId; Motivo = 'duplicado'; CaratulasOk = $false }
     }
 
     $estabaAbierto = Test-SteamCorriendo
@@ -225,12 +226,10 @@ function Invoke-AnadirJuego {
         # Otra vez, ahora con Steam cerrado: al salir reescribe shortcuts.vdf y lo leido antes
         # puede haber cambiado. Tiene que ir antes de copiar las imagenes: con un duplicado del
         # mismo appid, copiarlas machacaria las del acceso directo que ya existe.
-        if (-not $Reemplazar) {
-            $dup = Test-ShortcutDuplicado -RutaVdf $Steam.Shortcuts -Nombre $Nombre -Exe $Juego.Exe -LaunchOptions $Juego.LaunchOptions
-            if ($null -ne $dup) {
-                Registrar "Ya existe un acceso directo igual (entrada $dup). No se ha tocado nada."
-                return [pscustomobject]@{ Ok = $false; AppId = $appId; Motivo = 'duplicado'; CaratulasOk = $false }
-            }
+        $plan = Get-PlanAltaDeFichero -RutaVdf $Steam.Shortcuts -Juego $Juego -Nombre $Nombre @comoAnadir
+        if ($plan.Que -eq 'duplicado') {
+            Registrar "Ya existe un acceso directo igual (entrada $($plan.Entrada.Indice)). No se ha tocado nada."
+            return [pscustomobject]@{ Ok = $false; AppId = $appId; Motivo = 'duplicado'; CaratulasOk = $false }
         }
 
         $bak = Backup-Shortcuts -Ruta $Steam.Shortcuts -Log $Log
@@ -254,7 +253,7 @@ function Invoke-AnadirJuego {
 
         $r = Add-SteamShortcut -RutaVdf $Steam.Shortcuts -Nombre $Nombre -Exe $Juego.Exe `
                 -StartDir $Juego.StartDir -Icono $icono -LaunchOptions $Juego.LaunchOptions `
-                -Reemplazar:$Reemplazar -Log $Log
+                -OpcionesOrigen (Get-OpcionesOrigen $Juego) @comoAnadir -Log $Log
         if (-not $r.Ok) {
             # con la comprobacion de arriba no deberia pasar; si pasa, las imagenes recien
             # copiadas no son de nadie (salvo que el duplicado tenga el mismo appid)
@@ -304,6 +303,7 @@ function Invoke-QuitarJuego {
     param(
         [Parameter(Mandatory)]$Juego,
         [Parameter(Mandatory)]$Steam,
+        [object[]]$Otros = @(),     # los juegos detectados: la entrada de otra tienda no se quita
         [switch]$AbrirBigPicture,
         [switch]$NoReabrirSteam,
         [scriptblock]$Log = $null
@@ -320,7 +320,8 @@ function Invoke-QuitarJuego {
     try {
         # se busca con Steam ya cerrado: al salir reescribe el fichero y las claves pueden cambiar
         $existentes = @(Get-ShortcutsExistentes -Ruta $Steam.Shortcuts)
-        $indice = Find-ShortcutParaQuitar -Existentes $existentes -Nombre $Juego.Nombre -Exe $Juego.Exe -LaunchOptions $Juego.LaunchOptions
+        $indice = Find-ShortcutParaQuitar -Existentes $existentes -Nombre $Juego.Nombre -Exe $Juego.Exe -LaunchOptions $Juego.LaunchOptions `
+                      -Otros $Otros -OpcionesOrigen (Get-OpcionesOrigen $Juego)
         if ($null -eq $indice) {
             Registrar "No hay ningún acceso directo de '$($Juego.Nombre)' en Steam. No se ha tocado nada."
             return [pscustomobject]@{ Ok = $false; Motivo = 'no-esta' }
@@ -393,6 +394,7 @@ function Invoke-QuitarJuegos {
     param(
         [Parameter(Mandatory)][object[]]$Juegos,
         [Parameter(Mandatory)]$Steam,
+        [object[]]$Otros = @(),
         [switch]$AbrirBigPicture,
         [switch]$NoReabrirSteam,
         [scriptblock]$Log = $null
@@ -409,7 +411,7 @@ function Invoke-QuitarJuegos {
     try {
         # con Steam ya cerrado: al salir reescribe el fichero y las claves pueden cambiar
         $root = Read-ShortcutsOVacio -Ruta $Steam.Shortcuts
-        $res = @(Invoke-CambiosShortcuts -Root $root -Bajas $Juegos)
+        $res = @(Invoke-CambiosShortcuts -Root $root -Bajas $Juegos -Otros $Otros)
         $hechos = @($res | Where-Object { $_.Ok })
         if ($hechos.Count) {
             $bak = Backup-Shortcuts -Ruta $Steam.Shortcuts -Log $Log
@@ -439,13 +441,15 @@ function Invoke-QuitarJuegos {
 
 # Anade varios juegos. $Lote: objetos con Juego, Nombre, Rutas (las imagenes ya preparadas,
 # como las de la vista previa; vacio si no se pudieron preparar: el juego se anade sin ellas,
-# que prepararlas ahora seria con Steam cerrado) y Reemplazar (el de un juego que ha cambiado
-# de exe, que se actualiza aunque no se reemplacen todos). Devuelve un resultado por juego
+# que prepararlas ahora seria con Steam cerrado) y Actualizar (el de un juego que ha cambiado
+# de exe, que se pone al dia aunque no se reemplacen todos). $Otros: los juegos detectados, por
+# si la entrada con la que choca uno es de otra tienda. Devuelve un resultado por juego
 # (Invoke-CambiosShortcuts, con CaratulasOk), o $null si Steam no se cierra.
 function Invoke-AnadirJuegos {
     param(
         [Parameter(Mandatory)][object[]]$Lote,
         [Parameter(Mandatory)]$Steam,
+        [object[]]$Otros = @(),
         [switch]$Reemplazar,
         [switch]$AbrirBigPicture,
         [switch]$NoReabrirSteam,
@@ -455,13 +459,14 @@ function Invoke-AnadirJuegos {
     $altas = @(foreach ($x in @($Lote)) {
         [pscustomobject]@{ Nombre = $x.Nombre; Exe = $x.Juego.Exe; StartDir = $x.Juego.StartDir
                            Icono = $x.Juego.Icono; LaunchOptions = $x.Juego.LaunchOptions
-                           Reemplazar = [bool]$x.Reemplazar; Lote = $x }
+                           OpcionesOrigen = (Get-OpcionesOrigen $x.Juego)
+                           Actualizar = [bool]$x.Actualizar; Lote = $x }
     })
     Registrar "=== Añadir $(Get-CuentaJuegos $altas.Count) ==="
 
     # Antes de cerrar Steam, en una copia de lo leido: si no se puede anadir ninguno (ya estan
     # todos), no se cierra
-    $prueba = @(Invoke-CambiosShortcuts -Root (Read-ShortcutsOVacio -Ruta $Steam.Shortcuts) -Altas $altas -Reemplazar:$Reemplazar)
+    $prueba = @(Invoke-CambiosShortcuts -Root (Read-ShortcutsOVacio -Ruta $Steam.Shortcuts) -Altas $altas -Otros $Otros -Reemplazar:$Reemplazar)
     if (-not @($prueba | Where-Object { $_.Ok }).Count) {
         Registrar 'No hay nada que añadir: no se ha tocado Steam.'
         Write-ResumenLote -Resultados $prueba -Hecho 'añadidos' -Log $Log
@@ -480,7 +485,7 @@ function Invoke-AnadirJuegos {
         # Otra vez con Steam cerrado, y antes de copiar ninguna imagen: con un duplicado del
         # mismo appid, copiarlas machacaria las del acceso directo que ya existe
         $root = Read-ShortcutsOVacio -Ruta $Steam.Shortcuts
-        $res = @(Invoke-CambiosShortcuts -Root $root -Altas $altas -Reemplazar:$Reemplazar)
+        $res = @(Invoke-CambiosShortcuts -Root $root -Altas $altas -Otros $Otros -Reemplazar:$Reemplazar)
         $hechos = @($res | Where-Object { $_.Ok })
         foreach ($r in $res) { $r | Add-Member -NotePropertyName CaratulasOk -NotePropertyValue $false -Force }
         if (-not $hechos.Count) {
@@ -1002,6 +1007,10 @@ $script:Sencillo = $false
 # Por que se cierra la ventana al acabar la operacion ('' si no se cierra): lo pide la operacion
 # (Complete-CambioSteam) y lo hace Exit-Ocupado (ocupada, Add_Closing no la deja cerrarse)
 $script:CerrarAlAcabar = ''
+# Si config.json estaba roto o no se puede leer, lo que hay que decir (se ensena con la ventana
+# ya abierta, en ContentRendered; sin ajustes, siempre en el modo avanzado). Antes de la primera
+# lectura: uno roto se aparta.
+$script:AvisoConfig = Repair-Config
 # Los juegos elegidos a mano en la galeria, lo guardado en config.json: se lee aqui y solo
 # cambia al guardar uno (Save-Elegido) o al olvidarlo (Invoke-Olvidar). Si no se puede leer,
 # se arranca igual, sin ninguno.
@@ -1019,6 +1028,9 @@ $script:VistosGuardados = $script:VistosAntes
 # Las entradas de shortcuts.vdf que no son de ningun juego de la lista (Update-Todos): salen al
 # final, como 'NO INSTALADO' o 'SOLO EN STEAM', y solo se pueden quitar
 $script:SinJuego = @()
+# Los de 'Examinar' y los detectados, sin lo que solo esta en Steam: lo que reciben anadir y
+# quitar como -Otros, para no tomar por suya la entrada del mismo juego en otra tienda
+$script:JuegosLista = @()
 $script:UnidadesFijas = $null      # Get-UnidadesFijas, la primera vez que hace falta
 
 # Escribe en el registro y en la ventana SIN bombear mensajes. Es lo que se usa donde no se
@@ -1337,22 +1349,27 @@ function Update-Lista {
 # --- el estado de cada juego en Steam ----------------------------------
 # Estado de cada objeto de la lista, con su marca y su sitio en ella:
 #  'nuevo'          un juego de las tiendas que no estaba la vez anterior (y no esta en Steam)
-#  'cambiado'       en Steam con su nombre y otro exe: ya no arranca, se actualiza al anadirlo
+#  'cambiado'       en Steam con su nombre y otro exe: se actualiza al anadirlo (si el exe viejo
+#                   sigue en el disco, preguntando antes: Confirm-Sustituir)
 #  ''               sin mas
 #  'en-steam'       ya esta
+#  'otra-tienda'    en Steam con su nombre, pero es la entrada de otro juego de la lista (el mismo
+#                   en otra tienda): anadirlo pide "Reemplazar si ya existe" y no se puede quitar
 #  'no-instalado'   una entrada de Steam de un juego que ya no esta (Test-EntradaNoInstalada)
 #  'solo-en-steam'  una entrada de Steam que no es de nada de la lista (anadida a mano, con otro
 #                   programa, o de una app de la Store con su casilla quitada)
 # Los dos ultimos no son juegos detectados (SoloEnSteam): no se preparan ni se anaden.
-$OrdenEstado = @{ 'nuevo' = 0; 'cambiado' = 1; '' = 2; 'en-steam' = 3; 'no-instalado' = 4; 'solo-en-steam' = 5 }
+$OrdenEstado = @{ 'nuevo' = 0; 'cambiado' = 1; '' = 2; 'en-steam' = 3; 'otra-tienda' = 3; 'no-instalado' = 4; 'solo-en-steam' = 5 }
 $MarcaEstado = @{ 'nuevo' = 'NUEVO'; 'cambiado' = 'CAMBIADO EN STEAM'; '' = ''; 'en-steam' = 'YA EN STEAM'
+                  'otra-tienda' = 'EN STEAM DESDE OTRA TIENDA'
                   'no-instalado' = 'NO INSTALADO'; 'solo-en-steam' = 'SOLO EN STEAM' }
 
 # Pone el estado a un objeto de la lista. $Entrada es la de shortcuts.vdf que le toca ($null si
-# no hay): de ella sale YaEnSteam y, en uno cambiado, el appid de sus caratulas viejas.
+# no hay): de ella sale YaEnSteam (lo que se puede quitar: la de otra tienda no es suya) y, en
+# uno cambiado, el appid de sus caratulas viejas.
 function Set-EstadoJuego {
     param($Juego, [string]$Estado, $Entrada)
-    $Juego.YaEnSteam = ($null -ne $Entrada)
+    $Juego.YaEnSteam = ($null -ne $Entrada -and $Estado -ne 'otra-tienda')
     $Juego | Add-Member -NotePropertyName Estado -NotePropertyValue $Estado -Force
     $Juego | Add-Member -NotePropertyName Marca -NotePropertyValue $MarcaEstado[$Estado] -Force
     $Juego | Add-Member -NotePropertyName EntradaSteam -NotePropertyValue $Entrada -Force
@@ -1424,8 +1441,10 @@ function Update-Todos {
     $script:VaporeraEnSteam = ''
     if ($script:Steam) { $script:VaporeraEnSteam = Get-EstadoVaporera $existentes }
     $juegos = @(@($script:Manuales) + @($script:Detectados) | Where-Object { $_ })
+    $script:JuegosLista = $juegos
     foreach ($j in $juegos) {
-        $r = Get-EstadoEnSteam -Existentes $existentes -Nombre $j.Nombre -Exe $j.Exe -LaunchOptions $j.LaunchOptions
+        $r = Get-EstadoEnSteam -Existentes $existentes -Nombre $j.Nombre -Exe $j.Exe -LaunchOptions $j.LaunchOptions `
+                 -Otros $juegos -OpcionesOrigen (Get-OpcionesOrigen $j)
         $estado = $r.Estado
         if (-not $estado -and (Test-JuegoNuevo $j)) { $estado = 'nuevo' }
         Set-EstadoJuego $j $estado $r.Entrada
@@ -1786,7 +1805,8 @@ $ctl.LstJuegos.Add_SelectionChanged({
         $extra = ''
         switch ($j.Estado) {
             'en-steam' { $extra = '  |  OJO: ya hay un acceso directo con este nombre.' }
-            'cambiado' { $extra = "  |  En Steam está con otra ruta ($($j.EntradaSteam.Exe)) y ya no arranca: al añadirlo se actualiza, sin marcar «Reemplazar si ya existe»." }
+            'cambiado' { $extra = "  |  En Steam está con otra ruta ($($j.EntradaSteam.Exe)): al añadirlo se actualiza, sin marcar «Reemplazar si ya existe». Si ese ejecutable sigue en el disco, antes te pregunto." }
+            'otra-tienda' { $extra = '  |  OJO: en Steam ya está este juego, pero el de otra tienda. Para tener los dos, cambia el nombre antes de añadirlo; para sustituir al otro, marca «Reemplazar si ya existe».' }
             'nuevo'    { $extra = '  |  Nuevo desde la última vez que abriste la Vaporera.' }
         }
         $ctl.TxtDetalle.Text  = $j.Detalle + $extra
@@ -1980,6 +2000,7 @@ function Complete-Preparar {
         Update-VistaPrevia
         $texto = "Carátulas: $($c.Origen)"
         if ($d.Elegido) { $texto += ", del juego elegido a mano («$($d.Elegido.Titulo)»)" }
+        if ($c.SinRespuesta) { $texto += " (ha fallado la conexión con $($c.SinRespuesta))" }
         $ctl.TxtOrigenArte.Text = "$texto. Pulsa una imagen para elegir otra."
         Write-LogVentana 'Listas. Si te gustan, pulsa "2. Añadir a Steam". Si no, pulsa la imagen que quieras cambiar.'
     } catch {
@@ -2539,8 +2560,8 @@ foreach ($k in $HuecosVista.Keys) {
 }
 
 # --- los juegos que han cambiado de exe ('CAMBIADO EN STEAM') ---------------
-# Su entrada de Steam tiene su nombre y otro exe, y ya no lo arranca. Al anadirlos se
-# reemplaza sin necesidad de "Reemplazar si ya existe" y lo suyo pasa a la entrada nueva.
+# Su entrada de Steam tiene su nombre y otro exe. Al anadirlos se pone al dia sin necesidad de "Reemplazar si ya existe": conserva lo que se le hubiera puesto en Steam
+# (New-EntradaActualizada), y sus caratulas y su juego elegido a mano pasan al exe nuevo.
 
 # Las imagenes que ya tenia en config\grid\ la entrada vieja, copiadas a %TEMP% con los nombres
 # del appid nuevo: al actualizarlo con "Añadir marcados" se conservan (tambien las elegidas en
@@ -2591,18 +2612,73 @@ function Move-ElegidoCambiado {
     }
 }
 
+# Antes de cerrar Steam: si hay un juego abierto desde el, Steam lo cerraria, con la partida sin
+# guardar. $true si se puede seguir. Lo que ya se ha aceptado ($script:CierreAceptado) no se
+# vuelve a preguntar: "Añadir marcados" pregunta al empezar y otra vez con las caratulas listas,
+# por si mientras se ha abierto otro.
+$script:CierreAceptado = @()
+function Confirm-CerrarSteam {
+    param([switch]$Seguir)      # la segunda pregunta de la misma operacion
+    if (-not $Seguir) { $script:CierreAceptado = @() }
+    $abiertos = @(Get-JuegosEnMarcha -RutaVdf $script:Steam.Shortcuts -Propio (Get-JuegoVaporera) |
+                  Where-Object { $script:CierreAceptado -notcontains $_ })
+    if (-not $abiertos.Count) { return $true }
+    $lista = @($abiertos | ForEach-Object { "  • $_" }) -join "`r`n"
+    $texto = "Hay un juego abierto desde Steam:`r`n`r`n$lista`r`n`r`n" +
+             "Hay que cerrar Steam, y Steam lo cerrará también: lo que no hayas guardado se perderá.`r`n`r`n¿Seguir de todos modos?"
+    $resp = [Windows.MessageBox]::Show($win, $texto, 'Hay un juego abierto', 'YesNo', 'Warning', 'No')
+    if ($resp -eq 'Yes') { $script:CierreAceptado += $abiertos; return $true }
+    Add-Log "No se ha tocado nada: hay un juego abierto desde Steam ($($abiertos -join ', ')). Guarda la partida, ciérralo y repite."
+    return $false
+}
+
+# Si al anadirlo con $Nombre se pone al dia su entrada vieja. Con otro nombre se anade aparte: y si
+# es el de otra entrada, es un duplicado normal, no se le puede pasar por encima.
+function Test-SeActualiza {
+    param($Juego, [string]$Nombre)
+    return ($Juego.Estado -eq 'cambiado' -and $Nombre -eq [string]$Juego.EntradaSteam.Nombre)
+}
+
+# De los cambiados que se van a actualizar, los que tienen el exe viejo en el disco
+# (Test-EntradaConExe). Con "Reemplazar si ya existe" ya se ha pedido: ninguno.
+function Get-CambiadosConExe {
+    param([object[]]$Juegos = @())
+    if ($ctl.ChkReemplazar.IsChecked) { return @() }
+    return @($Juegos | Where-Object { $_ -and (Test-EntradaConExe $_.EntradaSteam) })
+}
+
+# $true si se pueden sustituir. $Resto: cuantos juegos mas hay en la operacion (se anaden igual).
+function Confirm-Sustituir {
+    param([object[]]$Juegos, [int]$Resto = 0)
+    $n = @($Juegos).Count
+    $max = 8
+    $lista = @($Juegos | Select-Object -First $max | ForEach-Object { "  • $($_.Nombre)`r`n     $($_.EntradaSteam.Exe)" })
+    if ($n -gt $max) { $lista += "  … y $($n - $max) más" }
+    $texto = $(if ($n -eq 1) { 'Este juego está en Steam con otro ejecutable, que sigue en el disco: puede que aún arranque.' }
+               else { 'Estos juegos están en Steam con otro ejecutable, que sigue en el disco: puede que aún arranquen.' }) +
+             "`r`n`r`n$($lista -join "`r`n")`r`n`r`n" +
+             $(if ($n -eq 1) { '¿Sustituirlo por el que he encontrado ahora?' } else { '¿Sustituirlos por los que he encontrado ahora?' }) +
+             "`r`n`r`nSi dices que no, " + $(if ($n -eq 1) { 'se queda como está' } else { 'se quedan como están' }) +
+             $(if ($Resto -eq 1) { ' y se añade el otro.' } elseif ($Resto) { " y se añaden los otros $Resto." } else { '.' })
+    return ([Windows.MessageBox]::Show($win, $texto, 'Sustituir en Steam', 'YesNo', 'Warning', 'No') -eq 'Yes')
+}
+
 function Invoke-Anadir {
     if (-not $script:Preparado) { return }
     if (-not $script:Steam) { Add-Log (Get-SteamMotivo); return }
     try {
         $p = $script:Preparado
+        $cambiado = Test-SeActualiza $p.Juego $p.Nombre
+        if ($cambiado -and @(Get-CambiadosConExe $p.Juego).Count -and -not (Confirm-Sustituir $p.Juego)) {
+            Add-Log "No se ha tocado nada: '$($p.Nombre)' se queda en Steam como estaba. Para tener los dos, cámbiale el nombre antes de añadirlo."
+            return
+        }
+        if (-not (Confirm-CerrarSteam)) { return }
         $p.Juego.LaunchOptions = $ctl.TxtOpciones.Text
-        # el que ha cambiado de exe se actualiza: su entrada vieja ya no arranca
-        $cambiado = ($p.Juego.Estado -eq 'cambiado')
         if ($cambiado) { Add-Log "'$($p.Nombre)' está en Steam con otra ruta: lo actualizo." }
         $r = Invoke-AnadirJuego -Juego $p.Juego -Nombre $p.Nombre -Steam $script:Steam `
-                -Reemplazar:([bool]$ctl.ChkReemplazar.IsChecked -or $cambiado) -AbrirBigPicture:([bool]$ctl.ChkBigPicture.IsChecked) `
-                -CaratulasListas $p.Rutas -Log $LogGui
+                -Reemplazar:([bool]$ctl.ChkReemplazar.IsChecked) -Actualizar:$cambiado -Otros $script:JuegosLista `
+                -AbrirBigPicture:([bool]$ctl.ChkBigPicture.IsChecked) -CaratulasListas $p.Rutas -Log $LogGui
         if ($r.Ok -and $cambiado) { Move-ElegidoCambiado $p.Juego }
         # si no ha ido bien, $script:Preparado sigue puesto y Update-Botones deja el boton vivo
         if ($r.Ok) { Clear-Preview; Update-Deteccion }
@@ -2622,7 +2698,8 @@ function Invoke-Quitar {
     # El nombre que sale en la pregunta es el del acceso directo, no el detectado: si se anadio
     # con otro nombre (casa por el exe), es ese el que el usuario reconoce en su biblioteca.
     $existentes = @(Get-ShortcutsExistentes -Ruta $script:Steam.Shortcuts)
-    $dup = Find-ShortcutParaQuitar -Existentes $existentes -Nombre $j.Nombre -Exe $j.Exe -LaunchOptions $j.LaunchOptions
+    $dup = Find-ShortcutParaQuitar -Existentes $existentes -Nombre $j.Nombre -Exe $j.Exe -LaunchOptions $j.LaunchOptions `
+               -Otros $script:JuegosLista -OpcionesOrigen (Get-OpcionesOrigen $j)
     $entrada = $existentes | Where-Object { $_.Indice -eq $dup } | Select-Object -First 1
     $nombre = if ($entrada) { $entrada.Nombre } else { $j.Nombre }
     $queda = $(if ($j.SoloEnSteam) { 'Lo que tengas instalado no se toca.' } else { 'El juego no se desinstala.' })
@@ -2630,11 +2707,11 @@ function Invoke-Quitar {
              "Se borran el acceso directo y sus carátulas. $queda`r`n" +
              "Si Steam está abierto se cerrará un momento; antes se hace copia de shortcuts.vdf."
     $resp = [Windows.MessageBox]::Show($win, $texto, 'Quitar de Steam', 'YesNo', 'Question', 'No')
-    if ($resp -ne 'Yes') { return }
+    if ($resp -ne 'Yes' -or -not (Confirm-CerrarSteam)) { return }
     try {
         # Steam solo se reabre (y en Big Picture, si esta marcado) si estaba abierto
         $bigPicture = ([bool]$ctl.ChkBigPicture.IsChecked -and (Test-SteamCorriendo))
-        $r = Invoke-QuitarJuego -Juego $j -Steam $script:Steam -AbrirBigPicture:([bool]$ctl.ChkBigPicture.IsChecked) -Log $LogGui
+        $r = Invoke-QuitarJuego -Juego $j -Steam $script:Steam -Otros $script:JuegosLista -AbrirBigPicture:([bool]$ctl.ChkBigPicture.IsChecked) -Log $LogGui
         if ($r.Ok) { Clear-Preview; Update-Deteccion; Complete-CambioSteam -Bien $true -BigPicture $bigPicture }
     } catch {
         Add-Log "ERROR: $($_.Exception.Message)"
@@ -2702,6 +2779,24 @@ function Get-ListaNombres {
     return ($lineas -join "`r`n")
 }
 
+# El nombre con el que se anade un marcado: el del cuadro de texto si es el seleccionado
+function Get-NombreAnadir {
+    param($Juego)
+    if ([object]::ReferenceEquals($Juego, $ctl.LstJuegos.SelectedItem)) {
+        $t = $ctl.TxtNombre.Text.Trim()
+        if ($t) { return $t }
+    }
+    return $Juego.Nombre
+}
+
+# Si un marcado ya esta en Steam y sin "Reemplazar si ya existe" se salta. El que esta desde otra
+# tienda solo choca por el nombre: con otro escrito, se anade.
+function Test-MarcadoYaEsta {
+    param($Juego)
+    if ($Juego.Estado -eq 'otra-tienda') { return ((Get-NombreAnadir $Juego) -eq $Juego.Nombre) }
+    return ($Juego.YaEnSteam -and $Juego.Estado -ne 'cambiado')
+}
+
 function Start-AnadirMarcados {
     if ($script:Ocupado) { return }
     # lo que solo esta en Steam se puede quitar, pero no anadir
@@ -2709,8 +2804,9 @@ function Start-AnadirMarcados {
     if (-not $marcados.Count) { return }
     if (-not $script:Steam) { Add-Log (Get-SteamMotivo); return }
     $reemplazar = [bool]$ctl.ChkReemplazar.IsChecked
-    $yaEstan = @($marcados | Where-Object { $_.YaEnSteam -and $_.Estado -ne 'cambiado' }).Count
-    $cambiados = @($marcados | Where-Object { $_.Estado -eq 'cambiado' }).Count
+    $yaEstan = @($marcados | Where-Object { Test-MarcadoYaEsta $_ }).Count
+    $actualizar = @($marcados | Where-Object { Test-SeActualiza $_ (Get-NombreAnadir $_) })
+    $cambiados = $actualizar.Count
     $texto = "¿Añadir $(Get-CuentaJuegos $marcados.Count) a Steam?`r`n`r`n$(Get-ListaNombres $marcados)`r`n`r`n" +
              "Primero se preparan las carátulas de cada uno (se puede cancelar). Después Steam se " +
              "cerrará una sola vez para añadirlos todos; antes se hace copia de shortcuts.vdf."
@@ -2728,6 +2824,15 @@ function Start-AnadirMarcados {
     if ($soloSteam) { $texto += "`r`n`r`nLos $soloSteam marcados que solo están en Steam no se añaden (se pueden quitar)." }
     $resp = [Windows.MessageBox]::Show($win, $texto, 'Añadir a Steam', 'YesNo', 'Question', 'No')
     if ($resp -ne 'Yes') { return }
+    # los que se dejan como estaban siguen marcados, como los que no se han podido anadir
+    $conExe = @(Get-CambiadosConExe $actualizar)
+    if ($conExe.Count -and -not (Confirm-Sustituir $conExe -Resto ($marcados.Count - $conExe.Count))) {
+        $marcados = @($marcados | Where-Object { $conExe -notcontains $_ })
+        $dejados = "Se quedan en Steam como estaban: $(@($conExe | ForEach-Object { $_.Nombre }) -join ', ')."
+        if (-not $marcados.Count) { Add-Log "No se ha tocado nada. $dejados"; return }
+        Add-Log $dejados
+    }
+    if (-not (Confirm-CerrarSteam)) { return }
 
     if (-not (Enter-Ocupado -Boton (Get-BotonTarea) -TextoOcupado 'Cancelar')) { return }
     $lanzada = $false
@@ -2741,15 +2846,11 @@ function Start-AnadirMarcados {
             $j = $marcados[$i]
             # una copia: al seleccionado se le ponen las opciones del cuadro sin tocar la lista
             $juego = $j.PSObject.Copy()
-            $nombre = $j.Nombre
-            if ([object]::ReferenceEquals($j, $sel)) {
-                $t = $ctl.TxtNombre.Text.Trim()
-                if ($t) { $nombre = $t }
-                $juego.LaunchOptions = $ctl.TxtOpciones.Text
-            }
+            $nombre = Get-NombreAnadir $j
+            if ([object]::ReferenceEquals($j, $sel)) { $juego.LaunchOptions = $ctl.TxtOpciones.Text }
             # el que ha cambiado de exe se actualiza aunque no se reemplacen todos
-            $cambiado = ($j.Estado -eq 'cambiado')
-            $x = [pscustomobject]@{ Item = $j; Juego = $juego; Nombre = $nombre; Rutas = $null; Reemplazar = $cambiado }
+            $cambiado = Test-SeActualiza $j $nombre
+            $x = [pscustomobject]@{ Item = $j; Juego = $juego; Nombre = $nombre; Rutas = $null; Actualizar = $cambiado; SinRespuesta = '' }
             $p = $script:Preparado
             $appId = Get-SteamShortcutAppId -ExeQuoted ('"' + $juego.Exe + '"') -AppName $nombre
             $viejas = $null
@@ -2762,7 +2863,7 @@ function Start-AnadirMarcados {
             } elseif ($viejas) {
                 $x.Rutas = $viejas
                 Add-Log "  '$nombre' está en Steam con otra ruta: se actualiza con las carátulas que ya tenía."
-            } elseif ($j.YaEnSteam -and -not $cambiado -and -not $reemplazar) {
+            } elseif (-not $reemplazar -and (Test-MarcadoYaEsta $j)) {
                 # se va a saltar (Invoke-AnadirJuegos lo vuelve a mirar): no hace falta prepararlo
             } else {
                 # el juego elegido a mano que tenga guardado, igual que en "1. Preparar"
@@ -2799,10 +2900,10 @@ function Start-AnadirMarcados {
                     try {
                         $c = New-CaratulasSteam -Juego $p.Juego -AppId $p.AppId -GridDir $p.Destino -NombreFinal $p.Nombre `
                                  -OrigenArte $OrigenArte -StoreIdElegido $p.StoreIdElegido -SgdbIdElegido $p.SgdbIdElegido -Log $Log
-                        $salida.Add([pscustomobject]@{ Indice = $p.Indice; Rutas = $c.Rutas })
+                        $salida.Add([pscustomobject]@{ Indice = $p.Indice; Rutas = $c.Rutas; SinRespuesta = $c.SinRespuesta })
                     } catch {
                         & $Log "  no se han podido preparar: $($_.Exception.Message)" | Out-Null
-                        $salida.Add([pscustomobject]@{ Indice = $p.Indice; Rutas = $null })
+                        $salida.Add([pscustomobject]@{ Indice = $p.Indice; Rutas = $null; SinRespuesta = '' })
                     }
                 }
                 $salida.ToArray()
@@ -2836,7 +2937,10 @@ function Complete-PrepararMarcados {
         return
     }
     foreach ($r in @($Salida.Resultado)) {
-        if ($r -and $r.Rutas) { $script:Lote[[int]$r.Indice].Rutas = $r.Rutas }
+        if ($r -and $r.Rutas) {
+            $script:Lote[[int]$r.Indice].Rutas = $r.Rutas
+            $script:Lote[[int]$r.Indice].SinRespuesta = [string]$r.SinRespuesta
+        }
     }
     [void]$win.Dispatcher.BeginInvoke([Windows.Threading.DispatcherPriority]::Background, [action]{ Invoke-FinAnadirMarcados })
 }
@@ -2848,9 +2952,13 @@ function Invoke-FinAnadirMarcados {
     $script:Lote = $null
     try {
         if (-not $lote) { return }
+        if (-not (Confirm-CerrarSteam -Seguir)) {
+            Complete-CambioSteam -Bien $false -Aviso 'No se ha añadido nada: hay un juego abierto.'
+            return
+        }
         $ctl[(Get-BotonTarea)].Content = 'Añadiendo…'   # Exit-Ocupado le devuelve su texto
-        # el mismo Reemplazar con el que se decidio que preparar (la casilla ya no se puede tocar)
-        $res = Invoke-AnadirJuegos -Lote $lote -Steam $script:Steam -Reemplazar:([bool]$ctl.ChkReemplazar.IsChecked) `
+        # la misma casilla con la que se decidio que preparar (ya no se puede tocar)
+        $res = Invoke-AnadirJuegos -Lote $lote -Steam $script:Steam -Otros $script:JuegosLista -Reemplazar:([bool]$ctl.ChkReemplazar.IsChecked) `
                    -AbrirBigPicture:([bool]$ctl.ChkBigPicture.IsChecked) -Log $LogGui
         if (-not $res) {
             Complete-CambioSteam -Bien $false -Aviso 'No se ha añadido nada: Steam no se ha cerrado.'
@@ -2859,21 +2967,29 @@ function Invoke-FinAnadirMarcados {
         # se desmarcan los que ya estan en Steam; los que han fallado siguen marcados
         foreach ($r in $res) {
             if ($r.Ok -or $r.Motivo -eq 'duplicado' -or $r.Motivo -eq 'repetido') { $r.Elemento.Lote.Item.Marcado = $false }
-            if ($r.Ok -and $r.Elemento.Lote.Reemplazar) { Move-ElegidoCambiado $r.Elemento.Lote.Item }
+            if ($r.Ok -and $r.Elemento.Lote.Actualizar) { Move-ElegidoCambiado $r.Elemento.Lote.Item }
         }
         $hechos = @($res | Where-Object { $_.Ok })
         if ($hechos.Count) { Clear-Preview; Update-Deteccion }
         else { Update-Casillas }
-        # Bien: alguno anadido, con sus caratulas, y ninguno con error (que ya estuviera no lo
-        # es). Si no se ha anadido ninguno, Steam no se ha tocado y no hace falta cerrarse.
+        # Bien: alguno anadido, con sus caratulas (y no las locales porque fallara la conexion), y
+        # ninguno con error (que ya estuviera no lo es). Si no se ha anadido ninguno, Steam no se ha tocado y no hace falta cerrarse.
         $fallos = @($res | Where-Object { -not $_.Ok -and $_.Motivo -ne 'duplicado' -and $_.Motivo -ne 'repetido' }).Count
         $sinArte = @($hechos | Where-Object { -not $_.CaratulasOk }).Count
+        $sinRed = @($hechos | Where-Object { $_.Elemento.Lote.SinRespuesta })
+        if ($sinRed.Count) {
+            Add-Log ("Con carátulas provisionales, porque ha fallado la conexión: $(@($sinRed | ForEach-Object { $_.Nombre }) -join ', '). " +
+                     'Para buscarlas otra vez, añádelos de nuevo con «Reemplazar si ya existe».')
+        }
         if ($fallos) {
             $t = $(if ($fallos -eq 1) { '1 juego no se ha podido añadir.' } else { "$fallos juegos no se han podido añadir." })
             Complete-CambioSteam -Bien $false -Aviso $t
         } elseif ($sinArte) {
             $t = $(if ($sinArte -eq 1) { '1 juego se ha añadido' } else { "$sinArte juegos se han añadido" })
             Complete-CambioSteam -Bien $false -Aviso "$t con las carátulas incompletas."
+        } elseif ($sinRed.Count) {
+            $t = $(if ($sinRed.Count -eq 1) { '1 juego se ha añadido' } else { "$($sinRed.Count) juegos se han añadido" })
+            Complete-CambioSteam -Bien $false -Aviso "$t con carátulas provisionales: ha fallado la conexión."
         } elseif ($hechos.Count) {
             Complete-CambioSteam -Bien $true -BigPicture ([bool]$ctl.ChkBigPicture.IsChecked) -Anadir
         }
@@ -2896,11 +3012,11 @@ function Invoke-QuitarMarcados {
     $otros = @(Get-Marcados).Count - $marcados.Count
     if ($otros) { $texto += "`r`n`r`nLos $otros marcados que no están en Steam no se tocan." }
     $resp = [Windows.MessageBox]::Show($win, $texto, 'Quitar de Steam', 'YesNo', 'Question', 'No')
-    if ($resp -ne 'Yes') { return }
+    if ($resp -ne 'Yes' -or -not (Confirm-CerrarSteam)) { return }
     try {
         # al quitar, Steam solo se reabre (y en Big Picture, si esta marcado) si estaba abierto
         $bigPicture = ([bool]$ctl.ChkBigPicture.IsChecked -and (Test-SteamCorriendo))
-        $res = Invoke-QuitarJuegos -Juegos $marcados -Steam $script:Steam -AbrirBigPicture:([bool]$ctl.ChkBigPicture.IsChecked) -Log $LogGui
+        $res = Invoke-QuitarJuegos -Juegos $marcados -Steam $script:Steam -Otros $script:JuegosLista -AbrirBigPicture:([bool]$ctl.ChkBigPicture.IsChecked) -Log $LogGui
         if (-not $res) {
             Complete-CambioSteam -Bien $false -Aviso 'No se ha quitado nada: Steam no se ha cerrado.'
             return
@@ -2985,13 +3101,14 @@ function Get-CaratulasVaporera {
 function Invoke-AnadirVaporera {
     if (-not $script:Steam) { Add-Log (Get-SteamMotivo); return }
     try {
+        if (-not (Confirm-CerrarSteam)) { return }
         $j = Get-JuegoVaporera
-        $reemplazar = ($script:VaporeraEnSteam -eq 'cambiada')
-        if ($reemplazar) { Add-Log 'La Vaporera ya estaba en Steam con otra ruta: la actualizo.' }
+        $cambiada = ($script:VaporeraEnSteam -eq 'cambiada')
+        if ($cambiada) { Add-Log 'La Vaporera ya estaba en Steam con otra ruta: la actualizo.' }
         $appId = Get-SteamShortcutAppId -ExeQuoted ('"' + $j.Exe + '"') -AppName $j.Nombre
         $rutas = Get-CaratulasVaporera -AppId $appId
         if (-not $rutas) { Add-Log 'Faltan las carátulas de docs\steam\: las compongo con el icono.' }
-        $r = Invoke-AnadirJuego -Juego $j -Nombre $j.Nombre -Steam $script:Steam -Reemplazar:$reemplazar `
+        $r = Invoke-AnadirJuego -Juego $j -Nombre $j.Nombre -Steam $script:Steam -Actualizar:$cambiada `
                 -AbrirBigPicture:([bool]$ctl.ChkBigPicture.IsChecked) -CaratulasListas $rutas -OrigenArte 'Local' -Log $LogGui
         if ($r.Ok) { Update-Deteccion }
         if ($r.Ok -and $r.CaratulasOk) { Complete-CambioSteam -Bien $true -BigPicture ([bool]$ctl.ChkBigPicture.IsChecked) -Anadir }
@@ -3167,6 +3284,7 @@ $win.Add_Activated({
     })
 })
 $win.Add_ContentRendered({
+    if ($script:AvisoConfig) { Write-LogVentana $script:AvisoConfig }
     Invoke-Ocupado { Update-Deteccion }
     Start-Mando
     $script:DesdeSteam = Test-AbiertaDesdeSteam

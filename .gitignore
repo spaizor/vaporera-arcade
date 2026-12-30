@@ -12,5 +12,6 @@ sgdb.key
 
 # Notas locales para Claude Code
 CLAUDE.md
+revisor.md
 .claude/
 prompt.txt

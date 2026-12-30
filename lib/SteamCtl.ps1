@@ -120,6 +120,75 @@ function Get-SteamInfo {
 
 function Test-SteamCorriendo { return [bool](Get-Process steam -ErrorAction SilentlyContinue) }
 
+# ---------------------------------------------------------------------
+#  Los juegos que Steam cerraria al cerrarse
+#
+#  Al salir, Steam le pide cerrarse a lo que ha lanzado y sigue vivo (comprobado el 27-12-2026):
+#  una partida sin guardar se pierde. Un juego de Xbox no corre peligro: gamelaunchhelper.exe
+#  termina a los pocos segundos, Steam lo da por acabado y el juego sigue abierto.
+#  Dos senales, porque ninguna basta sola:
+#   - RunningAppID (HKCU) es solo lo ultimo que se lanzo: si se abre la Vaporera desde Steam con un
+#     juego en marcha, dice la Vaporera.
+#   - los procesos hijos de steam.exe los dan todos, menos el juego que arranca otro programa
+#     y termina.
+# ---------------------------------------------------------------------
+
+# Con lo leido del registro y de los procesos, los nombres de lo que hay en marcha. $Procesos:
+# los hijos de steam.exe (ProcessId, ExecutablePath, CommandLine). $Existentes: las entradas de
+# shortcuts.vdf. $PidPropio y $Propio (Nombre, Exe, LaunchOptions): la Vaporera, que no cuenta.
+# $NombreApp: el nombre que da Steam al juego de $RunningAppId, si es uno de los suyos.
+function Select-JuegosEnMarcha {
+    param([uint32]$RunningAppId = 0, [object[]]$Procesos = @(), $Existentes, [int]$PidPropio = 0, $Propio = $null, [string]$NombreApp = '')
+    $nombres = New-Object System.Collections.Generic.List[string]
+    $deSteam = $false
+    if ($RunningAppId -ne 0) {
+        $e = @($Existentes) | Where-Object { $_ -and $_.AppId -eq $RunningAppId } | Select-Object -First 1
+        $esPropio = ($e -and $Propio -and (([string]$e.Nombre) -eq $Propio.Nombre -or
+                     (([string]$e.Exe) -eq $Propio.Exe -and ([string]$e.LaunchOptions) -eq [string]$Propio.LaunchOptions)))
+        if ($e) { if (-not $esPropio) { $nombres.Add([string]$e.Nombre) } }
+        else {
+            $deSteam = $true
+            $nombres.Add($(if ($NombreApp) { $NombreApp } else { 'Un juego' }))
+        }
+    }
+    foreach ($p in @($Procesos)) {
+        if (-not $p -or $p.ProcessId -eq $PidPropio -or -not $p.ExecutablePath) { continue }
+        $nombre = ''
+        if ($p.ExecutablePath -match '\\steamapps\\common\\([^\\]+)\\') {
+            # el de RunningAppID ya esta, con su nombre de verdad y no el de la carpeta
+            if (-not $deSteam) { $nombre = $matches[1] }
+        } else {
+            # Un acceso directo: su exe con sus opciones. Sin mirar las opciones, el explorador
+            # que abre Steam para ensenar una carpeta pareceria una app de la Store.
+            $e = @($Existentes) | Where-Object {
+                $_ -and ([string]$_.Exe) -eq $p.ExecutablePath -and
+                ([string]$p.CommandLine).IndexOf([string]$_.LaunchOptions, [StringComparison]::OrdinalIgnoreCase) -ge 0
+            } | Sort-Object { ([string]$_.LaunchOptions).Length } -Descending | Select-Object -First 1
+            if ($e) { $nombre = [string]$e.Nombre }
+        }
+        if ($nombre -and -not $nombres.Contains($nombre)) { $nombres.Add($nombre) }
+    }
+    return $nombres.ToArray()
+}
+
+# Los nombres de los juegos que Steam cerraria ahora mismo (vacio si no esta abierto). No lanza
+# nunca: si no se puede saber, no se avisa, como antes.
+function Get-JuegosEnMarcha {
+    param([Parameter(Mandatory)][string]$RutaVdf, $Propio = $null)
+    try {
+        $steam = Get-Process steam -ErrorAction SilentlyContinue | Select-Object -First 1
+        if (-not $steam) { return @() }
+        # un DWORD por encima de 2^31 (los appid de los accesos directos) puede llegar como UInt32
+        # o como Int32 negativo
+        $appId = [uint32]([int64](Get-ItemProperty 'HKCU:\Software\Valve\Steam' -ErrorAction SilentlyContinue).RunningAppID -band 4294967295)
+        $nombreApp = ''
+        if ($appId) { $nombreApp = [string](Get-ItemProperty "HKCU:\Software\Valve\Steam\Apps\$appId" -ErrorAction SilentlyContinue).Name }
+        $hijos = @(Get-CimInstance Win32_Process -Filter "ParentProcessId=$($steam.Id)" -ErrorAction SilentlyContinue)
+        return @(Select-JuegosEnMarcha -RunningAppId $appId -NombreApp $nombreApp -Procesos $hijos `
+                     -Existentes (Get-ShortcutsExistentes -Ruta $RutaVdf) -PidPropio $PID -Propio $Propio)
+    } catch { return @() }
+}
+
 function Stop-SteamYEsperar {
     param([string]$SteamExe, [int]$SegundosMax = 40, [scriptblock]$Log = $null)
     function Registrar($m) { if ($Log) { & $Log $m | Out-Null } }
@@ -199,6 +268,31 @@ function New-EntradaShortcut {
     return $e
 }
 
+# La entrada de un juego que ha cambiado de exe, puesta al dia: una copia de la vieja con el
+# appid, el exe, la carpeta y el icono nuevos. Lo demas (oculto, overlay, etiquetas, ultima
+# partida...) es lo que se le haya puesto en Steam y se conserva. El nombre se escribe porque el
+# appid sale de el: es el mismo, salvo quiza las mayusculas (se casa sin mirarlas).
+# Las opciones viejas se quedan solo si las detectadas estan vacias, y nunca si son la direccion
+# de una tienda (el juego era de Epic y ahora es el de Xbox): al exe nuevo no le dicen nada.
+function New-EntradaActualizada {
+    param(
+        [Parameter(Mandatory)][System.Collections.IDictionary]$Vieja,
+        [uint32]$AppId, [string]$Nombre, [string]$Exe, [string]$StartDir,
+        [string]$Icono = '', [string]$LaunchOptions = ''
+    )
+    $e = [ordered]@{}
+    foreach ($k in @($Vieja.Keys)) { $e[[string]$k] = $Vieja[$k] }
+    $e['appid']    = ConvertTo-VdfAppId -AppId $AppId
+    $e['AppName']  = $Nombre
+    $e['Exe']      = '"' + $Exe + '"'
+    $e['StartDir'] = '"' + $StartDir + '"'
+    $e['icon']     = $Icono
+    if ($LaunchOptions -or ([string]$Vieja['LaunchOptions']) -match '^\s*(uplay://|com\.epicgames\.launcher://|shell:AppsFolder)') {
+        $e['LaunchOptions'] = $LaunchOptions
+    }
+    return $e
+}
+
 # El nodo 'shortcuts' del VDF en objetos comparables
 function ConvertTo-ShortcutInfo {
     param($Shortcuts)
@@ -224,74 +318,139 @@ function Get-ShortcutsExistentes {
     return (ConvertTo-ShortcutInfo -Shortcuts $root['shortcuts'])
 }
 
-# UNICO criterio de duplicado de la aplicacion: mismo nombre, o el mismo exe con las mismas
-# opciones. Lo usan la marca 'YA EN STEAM' de la lista y la escritura del VDF, que antes
-# miraban cosas distintas (la lista solo el nombre) y se contradecian.
-# Devuelve la clave de la entrada que choca, o $null.
-function Find-ShortcutDuplicado {
-    param($Existentes, [string]$Nombre, [string]$Exe, [string]$LaunchOptions = '')
+# Si la entrada es la de otro juego de $Otros: su exe con sus opciones o, sin -SoloExacta, su exe
+# con su nombre (las opciones se editaron al anadirlo). $Otros puede traer al propio juego, que
+# no cuenta: se reconoce por el exe y las opciones con las que se detecto. Los programas
+# recientes tampoco: si una actualizacion deja en el disco el exe viejo, sale entre ellos y
+# pareceria otro juego.
+function Test-EntradaDeOtro {
+    param($Entrada, [object[]]$Otros = @(), [string]$Exe, [string]$OpcionesOrigen = '', [switch]$SoloExacta)
+    foreach ($o in @($Otros)) {
+        if (-not $o -or ([string]$o.Exe) -ne ([string]$Entrada.Exe) -or $o.Fuente -eq 'Reciente') { continue }
+        $suyas = Get-OpcionesOrigen $o
+        if (([string]$o.Exe) -eq $Exe -and $suyas -eq $OpcionesOrigen) { continue }
+        $opciones = [string]$Entrada.LaunchOptions
+        if ($opciones -eq $suyas -or $opciones -eq [string]$o.LaunchOptions) { return $true }
+        if (-not $SoloExacta -and ([string]$o.Nombre) -eq ([string]$Entrada.Nombre)) { return $true }
+    }
+    return $false
+}
+
+# UNICO criterio de la aplicacion para saber que entrada de Steam le toca a un juego. Lo usan la
+# lista, anadir, reemplazar y quitar: si cada uno mirase una cosa, se contradirian. De todas las
+# que casan, la mas exacta. Devuelve Entrada (de ConvertTo-ShortcutInfo, o $null) y Casa:
+#  'exacta'      su nombre, su exe y sus opciones
+#  'exe'         su exe y sus opciones, con otro nombre
+#  'nombre-exe'  su nombre y su exe, con otras opciones
+#  'nombre'      su nombre y otro exe
+#  'ajena'       su nombre, pero es la de otro juego de $Otros (el mismo juego en otra tienda)
+#  ''            ninguna
+# $Otros: los juegos detectados (Test-EntradaDeOtro). $OpcionesOrigen: las opciones con las que
+# se detecto este, si $LaunchOptions se ha editado.
+function Find-EntradaDeJuego {
+    param($Existentes, [string]$Nombre, [string]$Exe, [string]$LaunchOptions = '',
+          [object[]]$Otros = @(), [string]$OpcionesOrigen = $LaunchOptions)
+    $mejor = @{}
     foreach ($e in @($Existentes)) {
         if (-not $e) { continue }
         $mismoNombre = ([string]$e.Nombre) -eq $Nombre
-        $mismoExe    = (([string]$e.Exe) -eq $Exe) -and (([string]$e.LaunchOptions) -eq $LaunchOptions)
-        if ($mismoNombre -or $mismoExe) { return $e.Indice }
+        $mismoExe    = ([string]$e.Exe) -eq $Exe
+        $casa = ''
+        if ($mismoExe -and ([string]$e.LaunchOptions) -eq $LaunchOptions) {
+            $casa = $(if ($mismoNombre) { 'exacta' } else { 'exe' })
+        } elseif ($mismoNombre) {
+            # con su propio exe solo es de otro si lo lanza tal cual (dos juegos del mismo lanzador)
+            if (Test-EntradaDeOtro -Entrada $e -Otros $Otros -Exe $Exe -OpcionesOrigen $OpcionesOrigen -SoloExacta:$mismoExe) { $casa = 'ajena' }
+            else { $casa = $(if ($mismoExe) { 'nombre-exe' } else { 'nombre' }) }
+        }
+        if ($casa -and -not $mejor.ContainsKey($casa)) { $mejor[$casa] = $e }
     }
+    foreach ($casa in @('exacta', 'exe', 'nombre-exe', 'nombre', 'ajena')) {
+        if ($mejor.ContainsKey($casa)) { return [pscustomobject]@{ Casa = $casa; Entrada = $mejor[$casa] } }
+    }
+    return [pscustomobject]@{ Casa = ''; Entrada = $null }
+}
+
+# La clave de la entrada con la que choca un juego al anadirlo (la que se reemplazaria), o $null.
+# La de otra tienda tambien choca: para sustituirla hay que pedirlo.
+function Find-ShortcutDuplicado {
+    param($Existentes, [string]$Nombre, [string]$Exe, [string]$LaunchOptions = '',
+          [object[]]$Otros = @(), [string]$OpcionesOrigen = $LaunchOptions)
+    $r = Find-EntradaDeJuego -Existentes $Existentes -Nombre $Nombre -Exe $Exe -LaunchOptions $LaunchOptions -Otros $Otros -OpcionesOrigen $OpcionesOrigen
+    if ($r.Entrada) { return $r.Entrada.Indice }
     return $null
 }
 
-# La entrada que hay que quitar para un juego. Casan las mismas que en Find-ShortcutDuplicado,
-# pero se prefiere la mas exacta: la de su nombre, exe y opciones, luego la de su exe y
-# opciones y por ultimo la de su nombre. Con dos entradas del mismo nombre (una vieja que ya
-# no arranca y la buena), la vieja sale en la lista por su cuenta y quitarla no se puede llevar
-# la buena por ir antes en el fichero. Devuelve la clave, o $null.
+# La clave de la entrada que hay que quitar para un juego, o $null. La de otra tienda no es suya:
+# quitar el de Xbox no se puede llevar el de Epic.
 function Find-ShortcutParaQuitar {
-    param($Existentes, [string]$Nombre, [string]$Exe, [string]$LaunchOptions = '')
-    $porExe = $null
-    $porNombre = $null
-    foreach ($e in @($Existentes)) {
-        if (-not $e) { continue }
-        $mismoNombre = ([string]$e.Nombre) -eq $Nombre
-        $mismoExe    = (([string]$e.Exe) -eq $Exe) -and (([string]$e.LaunchOptions) -eq $LaunchOptions)
-        if ($mismoNombre -and $mismoExe) { return $e.Indice }
-        if ($mismoExe -and $null -eq $porExe) { $porExe = $e.Indice }
-        if ($mismoNombre -and $null -eq $porNombre) { $porNombre = $e.Indice }
-    }
-    if ($null -ne $porExe) { return $porExe }
-    return $porNombre
+    param($Existentes, [string]$Nombre, [string]$Exe, [string]$LaunchOptions = '',
+          [object[]]$Otros = @(), [string]$OpcionesOrigen = $LaunchOptions)
+    $r = Find-EntradaDeJuego -Existentes $Existentes -Nombre $Nombre -Exe $Exe -LaunchOptions $LaunchOptions -Otros $Otros -OpcionesOrigen $OpcionesOrigen
+    if ($r.Entrada -and $r.Casa -ne 'ajena') { return $r.Entrada.Indice }
+    return $null
 }
 
-# Lo mismo leyendo shortcuts.vdf. Es seguro con Steam abierto: solo lee.
-function Test-ShortcutDuplicado {
-    param([Parameter(Mandatory)][string]$RutaVdf, [string]$Nombre, [string]$Exe, [string]$LaunchOptions = '')
-    return (Find-ShortcutDuplicado -Existentes (Get-ShortcutsExistentes -Ruta $RutaVdf) `
-                -Nombre $Nombre -Exe $Exe -LaunchOptions $LaunchOptions)
+# Lo que se hace al anadir un juego, y con que entrada:
+#  'nueva'       no hay ninguna que case
+#  'actualizar'  con -Actualizar (un juego que ha cambiado de exe): se pone al dia la suya. La de
+#                otra tienda no lo es, y sin -Reemplazar se queda en 'duplicado'
+#  'reemplazar'  con -Reemplazar: se escribe de cero encima, sea de quien sea
+#  'duplicado'   hay una y no se ha pedido nada de lo anterior
+function Get-PlanAlta {
+    param($Existentes, [string]$Nombre, [string]$Exe, [string]$LaunchOptions = '',
+          [object[]]$Otros = @(), [string]$OpcionesOrigen = $LaunchOptions,
+          [switch]$Reemplazar, [switch]$Actualizar)
+    $r = Find-EntradaDeJuego -Existentes $Existentes -Nombre $Nombre -Exe $Exe -LaunchOptions $LaunchOptions -Otros $Otros -OpcionesOrigen $OpcionesOrigen
+    $que = 'duplicado'
+    if (-not $r.Entrada) { $que = 'nueva' }
+    elseif ($Actualizar -and $r.Casa -ne 'ajena') { $que = 'actualizar' }
+    elseif ($Reemplazar) { $que = 'reemplazar' }
+    return [pscustomobject]@{ Que = $que; Entrada = $r.Entrada }
+}
+
+# El plan leyendo shortcuts.vdf. Es seguro con Steam abierto: solo lee. $Juego es el de la lista
+# y $Nombre, el que se le va a poner.
+function Get-PlanAltaDeFichero {
+    param([Parameter(Mandatory)][string]$RutaVdf, [Parameter(Mandatory)]$Juego, [string]$Nombre,
+          [object[]]$Otros = @(), [switch]$Reemplazar, [switch]$Actualizar)
+    return (Get-PlanAlta -Existentes (Get-ShortcutsExistentes -Ruta $RutaVdf) -Nombre $Nombre -Exe $Juego.Exe `
+                -LaunchOptions ([string]$Juego.LaunchOptions) -Otros $Otros -OpcionesOrigen (Get-OpcionesOrigen $Juego) `
+                -Reemplazar:$Reemplazar -Actualizar:$Actualizar)
+}
+
+# Las opciones con las que se detecto un juego; las de ahora si no las trae apuntadas
+function Get-OpcionesOrigen {
+    param($Juego)
+    if ($null -ne $Juego.OpcionesOrigen) { return [string]$Juego.OpcionesOrigen }
+    return [string]$Juego.LaunchOptions
 }
 
 # ---------------------------------------------------------------------
 #  Lo que hay en Steam frente a lo detectado
 # ---------------------------------------------------------------------
 
-# La entrada de Steam que le toca a un juego de la lista y como esta:
-#  'en-steam'  una que lo lanza tal cual (exe y opciones), aunque se llame distinto; o una con
-#              su nombre y su exe (las opciones se editaron al anadirlo)
-#  'cambiado'  una con su nombre pero otro exe: el juego se ha movido o una actualizacion le ha
-#              cambiado el ejecutable, y la de Steam ya no lo arranca
-#  ''          ninguna
-# Casa con lo mismo que Find-ShortcutDuplicado (nombre, o exe con opciones): lo que no es ''
-# es lo que la escritura toma por duplicado. Devuelve Estado y Entrada (de ConvertTo-ShortcutInfo).
+# La entrada de Steam que le toca a un juego de la lista y como esta (Find-EntradaDeJuego):
+#  'en-steam'     una que lo lanza tal cual (exe y opciones), aunque se llame distinto; o una con
+#                 su nombre y su exe (las opciones se editaron al anadirlo)
+#  'cambiado'     una con su nombre pero otro exe: el juego se ha movido o una actualizacion le
+#                 ha cambiado el ejecutable, y la de Steam ya no lo arranca (casi siempre: Test-EntradaConExe)
+#  'otra-tienda'  una con su nombre, pero que es la de otro juego de $Otros: el mismo en otra
+#                 tienda. Esa sigue arrancando: es un duplicado normal, no uno cambiado
+#  ''             ninguna
+# Lo que no es '' es lo que la escritura toma por duplicado. Devuelve Estado y Entrada (de
+# ConvertTo-ShortcutInfo).
 function Get-EstadoEnSteam {
-    param($Existentes, [string]$Nombre, [string]$Exe, [string]$LaunchOptions = '')
-    $porNombre = $null
-    foreach ($e in @($Existentes)) {
-        if (-not $e) { continue }
-        if (([string]$e.Exe) -eq $Exe -and ([string]$e.LaunchOptions) -eq $LaunchOptions) {
-            return [pscustomobject]@{ Estado = 'en-steam'; Entrada = $e }
-        }
-        if ($null -eq $porNombre -and ([string]$e.Nombre) -eq $Nombre) { $porNombre = $e }
+    param($Existentes, [string]$Nombre, [string]$Exe, [string]$LaunchOptions = '',
+          [object[]]$Otros = @(), [string]$OpcionesOrigen = $LaunchOptions)
+    $r = Find-EntradaDeJuego -Existentes $Existentes -Nombre $Nombre -Exe $Exe -LaunchOptions $LaunchOptions -Otros $Otros -OpcionesOrigen $OpcionesOrigen
+    $estado = 'en-steam'
+    switch ($r.Casa) {
+        ''       { $estado = '' }
+        'nombre' { $estado = 'cambiado' }
+        'ajena'  { $estado = 'otra-tienda' }
     }
-    if ($null -eq $porNombre) { return [pscustomobject]@{ Estado = ''; Entrada = $null } }
-    $estado = $(if (([string]$porNombre.Exe) -eq $Exe) { 'en-steam' } else { 'cambiado' })
-    return [pscustomobject]@{ Estado = $estado; Entrada = $porNombre }
+    return [pscustomobject]@{ Estado = $estado; Entrada = $r.Entrada }
 }
 
 # Las entradas de Steam que no le tocan a ningun juego de $Juegos (la de cada uno la dice
@@ -302,7 +461,8 @@ function Get-EntradasSinJuego {
     $suyas = @{}
     foreach ($j in @($Juegos)) {
         if (-not $j) { continue }
-        $r = Get-EstadoEnSteam -Existentes $Existentes -Nombre $j.Nombre -Exe $j.Exe -LaunchOptions ([string]$j.LaunchOptions)
+        $r = Get-EstadoEnSteam -Existentes $Existentes -Nombre $j.Nombre -Exe $j.Exe -LaunchOptions ([string]$j.LaunchOptions) `
+                 -Otros $Juegos -OpcionesOrigen (Get-OpcionesOrigen $j)
         if ($r.Entrada) { $suyas[[string]$r.Entrada.Indice] = $true }
     }
     $lista = @()
@@ -336,8 +496,18 @@ function Test-EntradaNoInstalada {
     try { return (-not (Test-Path -LiteralPath $exe -PathType Leaf)) } catch { return $false }
 }
 
+# Si el exe de la entrada de un juego 'cambiado' sigue en el disco: puede que aun arranque (otro
+# lanzador, anadido a mano) y hay que preguntar antes de sustituirla. Por la URI de Epic o de
+# Ubisoft el exe es el de la tienda, no el del juego, que no se ha detectado: esa no cuenta.
+# Mira en cualquier unidad (una de red desconectada tarda): solo al ir a sustituirla, no en la lista.
+function Test-EntradaConExe {
+    param([Parameter(Mandatory)]$Entrada)
+    if (([string]$Entrada.LaunchOptions) -match '^(uplay|com\.epicgames\.launcher)://') { return $false }
+    return [IO.File]::Exists([string]$Entrada.Exe)
+}
+
 # ---------------------------------------------------------------------
-#  Anade (o reemplaza) un acceso directo. Steam DEBE estar cerrado.
+#  Anade (o reemplaza, o actualiza: Get-PlanAlta) un acceso directo. Steam DEBE estar cerrado.
 # ---------------------------------------------------------------------
 function Add-SteamShortcut {
     param(
@@ -346,7 +516,8 @@ function Add-SteamShortcut {
         [Parameter(Mandatory)][string]$Exe,
         [Parameter(Mandatory)][string]$StartDir,
         [string]$Icono = '', [string]$LaunchOptions = '',
-        [switch]$Reemplazar,
+        [switch]$Reemplazar, [switch]$Actualizar,
+        [object[]]$Otros = @(), [string]$OpcionesOrigen = $LaunchOptions,
         [scriptblock]$Log = $null
     )
     function Registrar($m) { if ($Log) { & $Log $m | Out-Null } }
@@ -359,27 +530,29 @@ function Add-SteamShortcut {
     $sc = $root['shortcuts']
 
     $info = @(ConvertTo-ShortcutInfo -Shortcuts $sc)
-    $existente = Find-ShortcutDuplicado -Existentes $info -Nombre $Nombre -Exe $Exe -LaunchOptions $LaunchOptions
+    $plan = Get-PlanAlta -Existentes $info -Nombre $Nombre -Exe $Exe -LaunchOptions $LaunchOptions `
+                -Otros $Otros -OpcionesOrigen $OpcionesOrigen -Reemplazar:$Reemplazar -Actualizar:$Actualizar
     # El appid de la entrada con la que choca. Al reemplazar puede no ser el nuevo (casa por
     # nombre con otro exe, o por exe con otro nombre) y entonces sus imagenes de config\grid\
     # se quedan huerfanas: quien llama las limpia con Remove-CaratulasHuerfanas.
+    $existente = $null
     $appIdAnterior = $null
-    if ($existente -ne $null) {
-        $appIdAnterior = ($info | Where-Object { $_.Indice -eq $existente } | Select-Object -First 1).AppId
-    }
-    if ($existente -ne $null -and -not $Reemplazar) {
+    if ($plan.Entrada) { $existente = [string]$plan.Entrada.Indice; $appIdAnterior = $plan.Entrada.AppId }
+    if ($plan.Que -eq 'duplicado') {
         return [pscustomobject]@{ Ok = $false; Motivo = 'duplicado'; Indice = $existente; AppId = $appId; AppIdAnterior = $appIdAnterior }
     }
 
-    $entrada = New-EntradaShortcut -AppId $appId -Nombre $Nombre -Exe $Exe -StartDir $StartDir -Icono $Icono -LaunchOptions $LaunchOptions
-
-    if ($existente -ne $null) {
-        $sc[$existente] = $entrada
+    $datos = @{ AppId = $appId; Nombre = $Nombre; Exe = $Exe; StartDir = $StartDir; Icono = $Icono; LaunchOptions = $LaunchOptions }
+    if ($plan.Que -eq 'actualizar') {
+        $sc[$existente] = New-EntradaActualizada -Vieja $sc[$existente] @datos
+        Registrar "Actualizada la entrada $existente."
+    } elseif ($plan.Que -eq 'reemplazar') {
+        $sc[$existente] = New-EntradaShortcut @datos
         Registrar "Reemplazada la entrada $existente."
     } else {
         $siguiente = 0
         foreach ($k in @($sc.Keys)) { $n = 0; if ([int]::TryParse($k, [ref]$n) -and $n -ge $siguiente) { $siguiente = $n + 1 } }
-        $sc["$siguiente"] = $entrada
+        $sc["$siguiente"] = New-EntradaShortcut @datos
         Registrar "Añadida como entrada $siguiente."
     }
 
@@ -432,10 +605,11 @@ function New-ResultadoCambio {
 # $Root es lo que devuelve Read-BinaryVdf y se modifica. $Bajas: objetos con Nombre, Exe y
 # LaunchOptions (los de la lista); de cada uno se quita la entrada con la que casa, con el mismo
 # criterio que la marca 'YA EN STEAM' y prefiriendo la mas exacta (Find-ShortcutParaQuitar).
-# $Altas: objetos con Nombre, Exe, StartDir, Icono, LaunchOptions y, si se quiere reemplazar
-# solo esa, Reemplazar. Primero las bajas, que renumeran las claves 0..n-1 como
-# Steam, y luego las altas. Cada cambio va por su cuenta: el que no se puede hacer, o falla, se
-# anota y los demas siguen. Devuelve un resultado por cambio, en el orden recibido: Ok, Motivo
+# $Altas: objetos con Nombre, Exe, StartDir, Icono, LaunchOptions y, en la de un juego que ha
+# cambiado de exe, Actualizar (Get-PlanAlta). $Otros: los juegos detectados, para no tomar por
+# suya la entrada de otra tienda (Find-EntradaDeJuego). Primero las bajas, que renumeran las
+# claves 0..n-1 como Steam, y luego las altas. Cada cambio va por su cuenta: el que no se puede
+# hacer, o falla, se anota y los demas siguen. Devuelve un resultado por cambio, en el orden recibido: Ok, Motivo
 # ('no-esta', 'duplicado', 'repetido' entre los propios elegidos, o el mensaje del error),
 # AppId (el de la entrada nueva), AppIdAnterior (el de la reemplazada), Quitados (appid de la
 # baja), NombreEnSteam (el de la entrada quitada), Clave (la entrada escrita, para retocarla
@@ -445,6 +619,7 @@ function Invoke-CambiosShortcuts {
         [Parameter(Mandatory)][System.Collections.IDictionary]$Root,
         [object[]]$Bajas = @(),
         [object[]]$Altas = @(),
+        [object[]]$Otros = @(),
         [switch]$Reemplazar
     )
     if (-not $Root['shortcuts']) { $Root['shortcuts'] = [ordered]@{} }
@@ -459,7 +634,8 @@ function Invoke-CambiosShortcuts {
             # las ya quitadas en este lote no cuentan: dos marcados que casan con la misma
             # entrada no la quitan "dos veces"
             $restantes = @(ConvertTo-ShortcutInfo -Shortcuts $sc | Where-Object { -not $quitar.ContainsKey([string]$_.Indice) })
-            $clave = Find-ShortcutParaQuitar -Existentes $restantes -Nombre $b.Nombre -Exe $b.Exe -LaunchOptions ([string]$b.LaunchOptions)
+            $clave = Find-ShortcutParaQuitar -Existentes $restantes -Nombre $b.Nombre -Exe $b.Exe `
+                         -LaunchOptions ([string]$b.LaunchOptions) -Otros $Otros -OpcionesOrigen (Get-OpcionesOrigen $b)
             if ($null -eq $clave) { $r.Motivo = 'no-esta' }
             else {
                 $info = $restantes | Where-Object { $_.Indice -eq $clave } | Select-Object -First 1
@@ -491,23 +667,27 @@ function Invoke-CambiosShortcuts {
                 $r.Motivo = 'repetido'
             } else {
                 $info = @(ConvertTo-ShortcutInfo -Shortcuts $sc)
-                $clave = Find-ShortcutDuplicado -Existentes $info -Nombre $a.Nombre -Exe $a.Exe -LaunchOptions $opciones
-                # cada alta puede pedir el suyo: la de un juego que ha cambiado de exe se
+                # cada alta puede pedir lo suyo: la de un juego que ha cambiado de exe se
                 # actualiza aunque no se haya pedido reemplazar todos
-                if ($null -ne $clave -and -not ($Reemplazar -or [bool]$a.Reemplazar)) {
-                    $r.Motivo = 'duplicado'; $r.Clave = [string]$clave
+                $plan = Get-PlanAlta -Existentes $info -Nombre $a.Nombre -Exe $a.Exe -LaunchOptions $opciones `
+                            -Otros $Otros -OpcionesOrigen (Get-OpcionesOrigen $a) -Reemplazar:$Reemplazar -Actualizar:([bool]$a.Actualizar)
+                # las claves son texto: con un entero el [ordered] indexa por posicion
+                if ($plan.Entrada) { $r.Clave = [string]$plan.Entrada.Indice }
+                if ($plan.Que -eq 'duplicado') {
+                    $r.Motivo = 'duplicado'
                 } else {
-                    $entrada = New-EntradaShortcut -AppId $r.AppId -Nombre $a.Nombre -Exe $a.Exe -StartDir $a.StartDir `
-                                   -Icono ([string]$a.Icono) -LaunchOptions $opciones
-                    if ($null -ne $clave) {
-                        # las claves son texto: con un entero el [ordered] indexa por posicion
-                        $r.AppIdAnterior = ($info | Where-Object { $_.Indice -eq $clave } | Select-Object -First 1).AppId
-                        $sc[[string]$clave] = $entrada
-                        $r.Clave = [string]$clave
+                    $datos = @{ AppId = $r.AppId; Nombre = $a.Nombre; Exe = $a.Exe; StartDir = $a.StartDir
+                                Icono = [string]$a.Icono; LaunchOptions = $opciones }
+                    if ($plan.Que -eq 'actualizar') {
+                        $sc[$r.Clave] = New-EntradaActualizada -Vieja $sc[$r.Clave] @datos
+                        $r.AppIdAnterior = $plan.Entrada.AppId
+                    } elseif ($plan.Que -eq 'reemplazar') {
+                        $sc[$r.Clave] = New-EntradaShortcut @datos
+                        $r.AppIdAnterior = $plan.Entrada.AppId
                     } else {
                         $siguiente = 0
                         foreach ($k in @($sc.Keys)) { $n = 0; if ([int]::TryParse($k, [ref]$n) -and $n -ge $siguiente) { $siguiente = $n + 1 } }
-                        $sc["$siguiente"] = $entrada
+                        $sc["$siguiente"] = New-EntradaShortcut @datos
                         $r.Clave = "$siguiente"
                     }
                     $r.Ok = $true
